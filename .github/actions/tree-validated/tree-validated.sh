@@ -43,24 +43,24 @@ result() {
   exit 0
 }
 
-tree=$(gh api "repos/$repo/git/commits/$sha" --jq .tree.sha 2>/dev/null) ||
+tree=$(gh api "repos/$repo/git/commits/$sha" --jq .tree.sha) ||
   result false "Cannot read commit $sha; running checks"
 
-pulls=$(gh api "repos/$repo/commits/$sha/pulls" 2>/dev/null) ||
+pulls=$(gh api "repos/$repo/commits/$sha/pulls") ||
   result false "Cannot list pull requests for $sha; running checks"
 head=$(jq -r --arg sha "$sha" \
   'first(.[] | select(.merged_at != null and .merge_commit_sha == $sha) | .head.sha) // empty' \
   <<<"$pulls")
 [[ -n "$head" ]] || result false "No merged pull request has merge commit $sha; running checks"
 
-head_tree=$(gh api "repos/$repo/git/commits/$head" --jq .tree.sha 2>/dev/null) ||
+head_tree=$(gh api "repos/$repo/git/commits/$head" --jq .tree.sha) ||
   result false "Cannot read pull request head $head; running checks"
 [[ "$head_tree" == "$tree" ]] ||
   result false "Tree differs from pull request head $head; running checks"
 
 passed=$(gh api -X GET "repos/$repo/commits/$head/check-runs" \
   -f check_name="$check_name" -f filter=latest \
-  --jq '[.check_runs[] | select(.conclusion == "success")] | length' 2>/dev/null) ||
+  --jq '[.check_runs[] | select(.conclusion == "success")] | length') ||
   result false "Cannot read check runs of $head; running checks"
 [[ "$passed" -gt 0 ]] ||
   result false "$check_name did not pass on pull request head $head; running checks"
