@@ -27,39 +27,47 @@ usage() {
   exit "${1:-2}"
 }
 
-# Whether a repository's renovate.json extends the preset.
-is_managed() {
-  local file
-  for file in renovate.json .github/renovate.json; do
-    if gh api -H "Accept: application/vnd.github.raw" "repos/$owner/$1/contents/$file" 2>/dev/null |
-      jq -e --arg p "$preset" '(.extends // []) | any(. == $p or startswith($p + "#") or startswith($p + ":"))' >/dev/null 2>&1; then
-      return 0
-    fi
-  done
-  return 1
-}
-
+# Print the managed repositories, one per line. A missing renovate.json is
+# null in GraphQL, so only real API errors fail the query.
 managed_repos() {
-  local repo
-  while IFS= read -r repo; do
-    if is_managed "$repo"; then echo "$repo"; fi
-  done < <(gh repo list "$owner" --limit 1000 --no-archived --source --json name --jq '.[].name' | sort -f)
+  gh api graphql --paginate -F owner="$owner" -F query=@- <<'GQL' |
+query($owner: String!, $endCursor: String) {
+  repositoryOwner(login: $owner) {
+    repositories(first: 100, after: $endCursor, ownerAffiliations: OWNER, isFork: false, isArchived: false) {
+      nodes {
+        name
+        a: object(expression: "HEAD:renovate.json") { ... on Blob { text } }
+        b: object(expression: "HEAD:.github/renovate.json") { ... on Blob { text } }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+GQL
+    jq -r --arg p "$preset" '.data.repositoryOwner.repositories.nodes[]
+      | select(any((.a, .b) | .text // empty | fromjson? | .extends[]?;
+          . == $p or startswith($p + "#") or startswith($p + ":")))
+      | .name' |
+    sort -f
 }
 
 require_managed() {
-  local repo
+  local managed repo
+  managed="$(managed_repos)"
   for repo in "$@"; do
-    is_managed "$repo" || die "$owner/$repo does not extend $preset"
+    grep -qixF -- "$repo" <<<"$managed" || die "$owner/$repo is not a managed repository"
   done
 }
 
-wanted_rulesets() {
-  echo "$spec/rulesets/main.json"
-  echo "$spec/rulesets/release-tags.json"
-}
+# Print the id of the live ruleset named $1 in the list $2, or nothing.
+ruleset_id() { jq -r --arg n "$1" 'map(select(.name == $n)) | first | .id // empty' <<<"$2"; }
 
-# Exit status of a GET that answers 204 when enabled and 404 when disabled.
-enabled_by_status() { gh api "$1" --silent >/dev/null 2>&1 && echo true || echo false; }
+# Enable (PUT) or disable (DELETE) repos/$1 as the spec value at $2 says.
+toggle() {
+  local method=DELETE
+  if [[ "$(jq -r "$2" "$spec/settings.json")" == true ]]; then method=PUT; fi
+  gh api -X "$method" "repos/$1" --silent
+}
 
 # Print one line per difference between a spec ruleset ($1) and the live one ($2).
 # Only parameters named in the spec are compared, so new API defaults do not
@@ -109,7 +117,13 @@ drift() {
 
   local want have
   want="$(jq -r .security.vulnerability_alerts "$spec/settings.json")"
-  have="$(enabled_by_status "repos/$r/vulnerability-alerts")"
+  have="$(gh api graphql -F owner="$owner" -F name="$repo" -F query=@- \
+    --jq .data.repository.hasVulnerabilityAlertsEnabled <<'GQL'
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) { hasVulnerabilityAlertsEnabled }
+}
+GQL
+  )"
   [[ "$have" == "$want" ]] || echo "security.vulnerability_alerts: $have -> $want"
   want="$(jq -r .security.automated_security_fixes "$spec/settings.json")"
   have="$(gh api "repos/$r/automated-security-fixes" --jq .enabled)"
@@ -130,24 +144,28 @@ drift() {
   local live file name id
   live="$(gh api "repos/$r/rulesets?includes_parents=false" --paginate)"
   local -a managed=()
-  while IFS= read -r file; do
+  for file in "$spec"/rulesets/*.json; do
     name="$(jq -r .name "$file")"
     managed+=("$name")
-    id="$(jq -r --arg n "$name" 'map(select(.name == $n)) | first | .id // empty' <<<"$live")"
+    id="$(ruleset_id "$name" "$live")"
     if [[ -z "$id" ]]; then
       echo "ruleset '$name': missing"
       continue
     fi
     ruleset_diff "$file" "$(gh api "repos/$r/rulesets/$id")" | sed "s/^/ruleset '$name' /"
-  done < <(wanted_rulesets)
+  done
   jq -r --args '.[].name | select(IN($ARGS.positional[]) | not) | "ruleset \u0027\(.)\u0027: not managed by the baseline"' \
     "${managed[@]}" <<<"$live"
 }
 
 cmd_check() {
   local -a repos=("$@")
-  ((${#repos[@]})) || mapfile -t repos < <(managed_repos)
-  require_managed "${repos[@]}"
+  if ((${#repos[@]})); then
+    require_managed "${repos[@]}"
+  else
+    mapfile -t repos < <(managed_repos)
+    wait "$!"
+  fi
   local repo out status=0
   for repo in "${repos[@]}"; do
     out="$(drift "$repo")"
@@ -172,16 +190,8 @@ apply_settings() {
 
 apply_security() {
   local r="$owner/$1" public
-  if [[ "$(jq -r .security.vulnerability_alerts "$spec/settings.json")" == true ]]; then
-    gh api -X PUT "repos/$r/vulnerability-alerts" --silent
-  else
-    gh api -X DELETE "repos/$r/vulnerability-alerts" --silent
-  fi
-  if [[ "$(jq -r .security.automated_security_fixes "$spec/settings.json")" == true ]]; then
-    gh api -X PUT "repos/$r/automated-security-fixes" --silent
-  else
-    gh api -X DELETE "repos/$r/automated-security-fixes" --silent
-  fi
+  toggle "$r/vulnerability-alerts" .security.vulnerability_alerts
+  toggle "$r/automated-security-fixes" .security.automated_security_fixes
 
   public="$(gh api "repos/$r" --jq '.visibility == "public"')"
   [[ "$public" == true ]] || return 0
@@ -189,25 +199,21 @@ apply_security() {
         secret_scanning: {status: .secret_scanning},
         secret_scanning_push_protection: {status: .secret_scanning_push_protection}}}' \
     "$spec/settings.json" | gh api -X PATCH "repos/$r" --input - --silent
-  if [[ "$(jq -r .public_security.private_vulnerability_reporting "$spec/settings.json")" == true ]]; then
-    gh api -X PUT "repos/$r/private-vulnerability-reporting" --silent
-  else
-    gh api -X DELETE "repos/$r/private-vulnerability-reporting" --silent
-  fi
+  toggle "$r/private-vulnerability-reporting" .public_security.private_vulnerability_reporting
 }
 
 apply_rulesets() {
   local repo="$1" r="$owner/$1" live file name id
   live="$(gh api "repos/$r/rulesets?includes_parents=false" --paginate)"
-  while IFS= read -r file; do
+  for file in "$spec"/rulesets/*.json; do
     name="$(jq -r .name "$file")"
-    id="$(jq -r --arg n "$name" 'map(select(.name == $n)) | first | .id // empty' <<<"$live")"
+    id="$(ruleset_id "$name" "$live")"
     if [[ -n "$id" ]]; then
       gh api -X PUT "repos/$r/rulesets/$id" --input "$file" --silent
     else
       gh api -X POST "repos/$r/rulesets" --input "$file" --silent
     fi
-  done < <(wanted_rulesets)
+  done
 }
 
 cmd_apply() {
@@ -225,9 +231,10 @@ cmd_apply() {
   if [[ "$all" == true ]]; then
     ((${#repos[@]} == 0)) || die "use either --all or repository names"
     mapfile -t repos < <(managed_repos)
+    wait "$!"
   fi
   ((${#repos[@]})) || die "apply needs repository names or --all"
-  require_managed "${repos[@]}"
+  [[ "$all" == true ]] || require_managed "${repos[@]}"
 
   local part
   for part in ${parts//,/ }; do
