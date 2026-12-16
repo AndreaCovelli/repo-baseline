@@ -158,6 +158,22 @@ GQL
     "${managed[@]}" <<<"$live"
 }
 
+# Print the drift report for one repository and set drifted=1 if it differs.
+# Never call it from `if`, `while`, `!`, `&&` or `||`: there bash ignores
+# errexit, so a failed request would read as no drift.
+drifted=0
+report() {
+  local out
+  out="$(drift "$1")"
+  if [[ -z "$out" ]]; then
+    printf '%s: ok\n' "$1"
+  else
+    printf '%s:\n' "$1"
+    printf '  %s\n' "${out//$'\n'/$'\n'  }"
+    drifted=1
+  fi
+}
+
 cmd_check() {
   local -a repos=("$@")
   if ((${#repos[@]})); then
@@ -166,18 +182,11 @@ cmd_check() {
     mapfile -t repos < <(managed_repos)
     wait "$!"
   fi
-  local repo out status=0
+  local repo
   for repo in "${repos[@]}"; do
-    out="$(drift "$repo")"
-    if [[ -z "$out" ]]; then
-      printf '%s: ok\n' "$repo"
-    else
-      printf '%s:\n' "$repo"
-      printf '  %s\n' "${out//$'\n'/$'\n'  }"
-      status=1
-    fi
+    report "$repo"
   done
-  return "$status"
+  return "$drifted"
 }
 
 apply_settings() {
@@ -241,15 +250,15 @@ cmd_apply() {
     [[ ",$all_parts," == *",$part,"* ]] || die "unknown part $part"
   done
 
-  local repo status=0
+  local repo
   for repo in "${repos[@]}"; do
     for part in ${parts//,/ }; do
       printf '%s: applying %s\n' "$repo" "$part"
       "apply_$part" "$repo"
     done
-    cmd_check "$repo" || status=1
+    report "$repo"
   done
-  return "$status"
+  return "$drifted"
 }
 
 (($#)) || usage
