@@ -103,8 +103,9 @@ job, which bills an extra minute on every run. Migrate to the check action.
 
 ## Settings and rulesets
 
-`baseline/` describes the repository settings, Actions token permissions,
-security features, and rulesets every managed repository should have. A
+`baseline/` describes the repository settings, Actions token permissions, the
+requirement to pin actions by full commit SHA, security features, and rulesets
+every managed repository should have. A
 repository is managed when it is a non-archived, non-fork repository of the
 owner whose `renovate.json` extends `github>AndreaCovelli/renovate-config`.
 Repositories are discovered at run time, so no list of repository names is kept
