@@ -22,6 +22,10 @@ run = "zizmor ."
 description = "Check that the baseline specs are valid JSON"
 run = "jq empty baseline/*.json baseline/rulesets/*.json renovate.json"
 
+[tasks."check:tests"]
+description = "Run offline behavior tests"
+run = "python3 -B -m unittest discover -s tests"
+
 [tasks.check]
 description = "Run all repository checks"
 run = [
@@ -29,6 +33,7 @@ run = [
   { task = "check:security" },
   { task = "check:shell" },
   { task = "check:json" },
+  { task = "check:tests" },
 ]
 
 [tasks.drift]

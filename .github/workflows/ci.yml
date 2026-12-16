@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   # Cancel superseded pull request runs only: every push to main must report
   # Validate and seed the caches.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -42,6 +42,7 @@ jobs:
             .github/**
             baseline/**
             bin/**
+            tests/**
             mise.toml
             mise.lock
             renovate.json

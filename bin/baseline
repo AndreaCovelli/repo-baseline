@@ -44,10 +44,8 @@ query($owner: String!, $endCursor: String) {
   }
 }
 GQL
-    jq -r --arg p "$preset" '.data.repositoryOwner.repositories.nodes[]
-      | select(any((.a, .b) | .text // empty | fromjson? | .extends[]?;
-          . == $p or startswith($p + "#") or startswith($p + ":")))
-      | .name' |
+    jq -c '.data.repositoryOwner.repositories.nodes[]' |
+    python3 "$root/bin/managed-repos.py" "$preset" "$owner" |
     sort -f
 }
 
@@ -64,8 +62,12 @@ ruleset_id() { jq -r --arg n "$1" 'map(select(.name == $n)) | first | .id // emp
 
 # Enable (PUT) or disable (DELETE) repos/$1 as the spec value at $2 says.
 toggle() {
-  local method=DELETE
-  if [[ "$(jq -r "$2" "$spec/settings.json")" == true ]]; then method=PUT; fi
+  local method
+  case "$(jq -c "$2" "$spec/settings.json")" in
+    true) method=PUT ;;
+    false) method=DELETE ;;
+    *) die "invalid boolean $2 in settings.json" ;;
+  esac
   gh api -X "$method" "repos/$1" --silent
 }
 
@@ -241,6 +243,39 @@ apply_rulesets() {
   done
 }
 
+# Validate toggle values before any request can change a repository.
+validate_settings() {
+  jq -s -e 'length == 1 and (.[0] | [(.security.vulnerability_alerts, .security.automated_security_fixes,
+    .security.immutable_releases, .public_security.private_vulnerability_reporting)
+    | type == "boolean"] | all)' "$spec/settings.json" >/dev/null ||
+    die "settings.json requires boolean security toggle values"
+}
+
+requires_validate() {
+  jq -s -e 'if length != 1 then error("expected one ruleset") else .[0] |
+    .enforcement == "active" and .target == "branch" and
+    (.conditions.ref_name.include | index("~DEFAULT_BRANCH") != null) and
+    (.conditions.ref_name.exclude | index("~DEFAULT_BRANCH") == null) and
+    any(.rules[]?; .type == "required_status_checks" and
+      any(.parameters.required_status_checks[]?; .context == "Validate" and .integration_id == 15368)) end' <<<"$1" >/dev/null
+}
+
+# First activation must have an Actions check reported on the current tip.
+preflight_ruleset() {
+  local r="$owner/$1" live id current count
+  live="$(gh api "repos/$r/rulesets?includes_parents=false" --paginate)"
+  id="$(ruleset_id main "$live")"
+  if [[ -n "$id" ]]; then
+    current="$(gh api "repos/$r/rulesets/$id")"
+    # Any exclusion could match the default branch by name or pattern.
+    if requires_validate "$current" && jq -e '.conditions.ref_name.exclude == []' <<<"$current" >/dev/null; then
+      return
+    fi
+  fi
+  count="$(gh api -X GET "repos/$r/commits/HEAD/check-runs" -f check_name=Validate -F app_id=15368 --jq '[.check_runs[] | select(.name == "Validate" and .app.id == 15368 and .status == "completed")] | length')"
+  [[ "$count" -gt 0 ]] || die "$r: default branch tip has no completed GitHub Actions Validate check; enable CI and wait for it to report before applying rulesets"
+}
+
 cmd_apply() {
   local parts="$all_parts" all=false
   local -a repos=()
@@ -261,12 +296,23 @@ cmd_apply() {
   ((${#repos[@]})) || die "apply needs repository names or --all"
   [[ "$all" == true ]] || require_managed "${repos[@]}"
 
-  local part
+  local part needs_rulesets=false
   for part in ${parts//,/ }; do
     [[ ",$all_parts," == *",$part,"* ]] || die "unknown part $part"
+    [[ "$part" != rulesets ]] || needs_rulesets=true
   done
 
   local repo
+  if [[ "$needs_rulesets" == true ]]; then
+    local desired status
+    desired="$(cat "$spec/rulesets/main.json")"
+    if requires_validate "$desired"; then
+      for repo in "${repos[@]}"; do preflight_ruleset "$repo"; done
+    else
+      status=$?
+      [[ "$status" == 1 ]] || die "cannot parse main ruleset spec"
+    fi
+  fi
   for repo in "${repos[@]}"; do
     for part in ${parts//,/ }; do
       printf '%s: applying %s\n' "$repo" "$part"
@@ -279,8 +325,8 @@ cmd_apply() {
 
 (($#)) || usage
 case "$1" in
-  check) shift; cmd_check "$@" ;;
-  apply) shift; cmd_apply "$@" ;;
+  check) validate_settings; shift; cmd_check "$@" ;;
+  apply) validate_settings; shift; cmd_apply "$@" ;;
   -h|--help) usage 0 ;;
   *) usage ;;
 esac
