@@ -109,12 +109,6 @@ seeds the new key.
 Only pushes to the default branch save caches. PRs can read the base
 branch's caches, but cannot populate that branch's cache scope.
 
-### Deprecated reusable workflow
-
-`.github/workflows/check.yml` stays unchanged until v2.0.0. A called workflow's
-check is named `<caller job> / Check`, so it needs a separate `Validate` gate
-job, which bills an extra minute on every run. Migrate to the check action.
-
 ## Settings and rulesets
 
 `baseline/` describes the repository settings, Actions token permissions, the
