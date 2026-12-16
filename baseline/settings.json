@@ -17,7 +17,8 @@
   },
   "security": {
     "vulnerability_alerts": true,
-    "automated_security_fixes": false
+    "automated_security_fixes": false,
+    "immutable_releases": true
   },
   "public_security": {
     "secret_scanning": "enabled",

@@ -130,6 +130,9 @@ GQL
   want="$(jq -r .security.automated_security_fixes "$spec/settings.json")"
   have="$(gh api "repos/$r/automated-security-fixes" --jq .enabled)"
   [[ "$have" == "$want" ]] || echo "security.automated_security_fixes: $have -> $want"
+  want="$(jq -r .security.immutable_releases "$spec/settings.json")"
+  have="$(gh api "repos/$r/immutable-releases" --jq .enabled)"
+  [[ "$have" == "$want" ]] || echo "security.immutable_releases: $have -> $want"
 
   if [[ "$public" == true ]]; then
     jq -r --slurpfile s "$spec/settings.json" '
@@ -210,6 +213,7 @@ apply_security() {
   local r="$owner/$1" public
   toggle "$r/vulnerability-alerts" .security.vulnerability_alerts
   toggle "$r/automated-security-fixes" .security.automated_security_fixes
+  toggle "$r/immutable-releases" .security.immutable_releases
 
   public="$(gh api "repos/$r" --jq '.visibility == "public"')"
   [[ "$public" == true ]] || return 0
