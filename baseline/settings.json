@@ -12,9 +12,13 @@
     "default_workflow_permissions": "read",
     "can_approve_pull_request_reviews": false
   },
+  "actions_permissions": {
+    "sha_pinning_required": true
+  },
   "security": {
     "vulnerability_alerts": true,
-    "automated_security_fixes": false
+    "automated_security_fixes": false,
+    "immutable_releases": true
   },
   "public_security": {
     "secret_scanning": "enabled",

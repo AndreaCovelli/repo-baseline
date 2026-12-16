@@ -26,8 +26,8 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      # A local action needs the repository first; this dogfoods the actions
-      # from this commit.
+      # The check action needs the full history on push to diff against the
+      # previous commit. `$/` dogfoods the actions from this commit.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
 
       - name: Check
-        uses: ./.github/actions/check
+        uses: $/.github/actions/check
         with:
           checkout: "false"
           paths: |

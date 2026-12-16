@@ -98,22 +98,27 @@ ruleset_diff() {
     | .[]'
 }
 
+# Print "$2.<key>: live -> spec" for each key of the spec object $1 whose value
+# differs in the live JSON object on stdin.
+spec_diff() {
+  jq -r --slurpfile s "$spec/settings.json" --arg section "$1" --arg label "$2" '
+    . as $have | $s[0][$section] | to_entries[]
+    | select($have[.key] != .value)
+    | "\($label).\(.key): \($have[.key]) -> \(.value)"'
+}
+
 # Print drift lines for one repository.
 drift() {
   local repo="$1" r="$owner/$1" info public
   info="$(gh api "repos/$r")"
   public="$(jq -r '.visibility == "public"' <<<"$info")"
 
-  jq -r --slurpfile s "$spec/settings.json" '
-    . as $have | $s[0].repository | to_entries[]
-    | select($have[.key] != .value)
-    | "settings.\(.key): \($have[.key]) -> \(.value)"' <<<"$info"
-
-  gh api "repos/$r/actions/permissions/workflow" |
-    jq -r --slurpfile s "$spec/settings.json" '
-      . as $have | $s[0].actions_workflow_permissions | to_entries[]
-      | select($have[.key] != .value)
-      | "actions.\(.key): \($have[.key]) -> \(.value)"'
+  spec_diff repository settings <<<"$info"
+  gh api "repos/$r/actions/permissions/workflow" | spec_diff actions_workflow_permissions actions
+  # GitHub ignores these settings, and keeps them false, while Actions is
+  # disabled, so a disabled repository cannot drift from them.
+  gh api "repos/$r/actions/permissions" --jq 'select(.enabled)' |
+    spec_diff actions_permissions actions
 
   local want have
   want="$(jq -r .security.vulnerability_alerts "$spec/settings.json")"
@@ -128,6 +133,9 @@ GQL
   want="$(jq -r .security.automated_security_fixes "$spec/settings.json")"
   have="$(gh api "repos/$r/automated-security-fixes" --jq .enabled)"
   [[ "$have" == "$want" ]] || echo "security.automated_security_fixes: $have -> $want"
+  want="$(jq -r .security.immutable_releases "$spec/settings.json")"
+  have="$(gh api "repos/$r/immutable-releases" --jq .enabled)"
+  [[ "$have" == "$want" ]] || echo "security.immutable_releases: $have -> $want"
 
   if [[ "$public" == true ]]; then
     jq -r --slurpfile s "$spec/settings.json" '
@@ -158,6 +166,22 @@ GQL
     "${managed[@]}" <<<"$live"
 }
 
+# Print the drift report for one repository and set drifted=1 if it differs.
+# Never call it from `if`, `while`, `!`, `&&` or `||`: there bash ignores
+# errexit, so a failed request would read as no drift.
+drifted=0
+report() {
+  local out
+  out="$(drift "$1")"
+  if [[ -z "$out" ]]; then
+    printf '%s: ok\n' "$1"
+  else
+    printf '%s:\n' "$1"
+    printf '  %s\n' "${out//$'\n'/$'\n'  }"
+    drifted=1
+  fi
+}
+
 cmd_check() {
   local -a repos=("$@")
   if ((${#repos[@]})); then
@@ -166,18 +190,11 @@ cmd_check() {
     mapfile -t repos < <(managed_repos)
     wait "$!"
   fi
-  local repo out status=0
+  local repo
   for repo in "${repos[@]}"; do
-    out="$(drift "$repo")"
-    if [[ -z "$out" ]]; then
-      printf '%s: ok\n' "$repo"
-    else
-      printf '%s:\n' "$repo"
-      printf '  %s\n' "${out//$'\n'/$'\n'  }"
-      status=1
-    fi
+    report "$repo"
   done
-  return "$status"
+  return "$drifted"
 }
 
 apply_settings() {
@@ -186,12 +203,20 @@ apply_settings() {
     gh api -X PATCH "repos/$r" --input - --silent
   jq .actions_workflow_permissions "$spec/settings.json" |
     gh api -X PUT "repos/$r/actions/permissions/workflow" --input - --silent
+  # The PUT requires `enabled` and resets an omitted allowed_actions, so keep
+  # both live values. A repository with Actions disabled has no allowed_actions.
+  gh api "repos/$r/actions/permissions" |
+    jq --slurpfile s "$spec/settings.json" '
+      {enabled, allowed_actions} | with_entries(select(.value != null))
+      | . + $s[0].actions_permissions' |
+    gh api -X PUT "repos/$r/actions/permissions" --input - --silent
 }
 
 apply_security() {
   local r="$owner/$1" public
   toggle "$r/vulnerability-alerts" .security.vulnerability_alerts
   toggle "$r/automated-security-fixes" .security.automated_security_fixes
+  toggle "$r/immutable-releases" .security.immutable_releases
 
   public="$(gh api "repos/$r" --jq '.visibility == "public"')"
   [[ "$public" == true ]] || return 0
@@ -241,15 +266,15 @@ cmd_apply() {
     [[ ",$all_parts," == *",$part,"* ]] || die "unknown part $part"
   done
 
-  local repo status=0
+  local repo
   for repo in "${repos[@]}"; do
     for part in ${parts//,/ }; do
       printf '%s: applying %s\n' "$repo" "$part"
       "apply_$part" "$repo"
     done
-    cmd_check "$repo" || status=1
+    report "$repo"
   done
-  return "$status"
+  return "$drifted"
 }
 
 (($#)) || usage
