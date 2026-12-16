@@ -115,7 +115,10 @@ drift() {
 
   spec_diff repository settings <<<"$info"
   gh api "repos/$r/actions/permissions/workflow" | spec_diff actions_workflow_permissions actions
-  gh api "repos/$r/actions/permissions" | spec_diff actions_permissions actions
+  # GitHub ignores these settings, and keeps them false, while Actions is
+  # disabled, so a disabled repository cannot drift from them.
+  gh api "repos/$r/actions/permissions" --jq 'select(.enabled)' |
+    spec_diff actions_permissions actions
 
   local want have
   want="$(jq -r .security.vulnerability_alerts "$spec/settings.json")"
