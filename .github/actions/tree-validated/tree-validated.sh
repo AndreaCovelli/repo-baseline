@@ -58,8 +58,10 @@ head_tree=$(gh api "repos/$repo/git/commits/$head" --jq .tree.sha) ||
 [[ "$head_tree" == "$tree" ]] ||
   result false "Tree differs from pull request head $head; running checks"
 
+app_filter=()
+if [[ "$check_name" == Validate ]]; then app_filter=(-F app_id=15368); fi
 passed=$(gh api -X GET "repos/$repo/commits/$head/check-runs" \
-  -f check_name="$check_name" -f filter=latest \
+  -f check_name="$check_name" -f filter=latest "${app_filter[@]}" \
   --jq '[.check_runs[] | select(.conclusion == "success")] | length') ||
   result false "Cannot read check runs of $head; running checks"
 [[ "$passed" -gt 0 ]] ||

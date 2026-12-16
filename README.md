@@ -15,16 +15,16 @@ typical run.
 On a push to the default branch it also skips the task when the pushed commit
 is the squash merge of a pull request whose head had the same tree and passed
 `Validate`: that exact code was already checked. It still installs the tools and,
-when `setup-task` is set, runs it to seed a missing dependency cache, because pull
-requests only read caches. Without a setup task, only a push that runs the checks
-saves the cache.
+when `setup-task` and a valid dependency cache are configured, runs setup to seed
+a missing cache, because pull requests only read caches. Without a setup task,
+only a push that runs the checks saves the cache.
 
 ```yaml
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -55,7 +55,7 @@ jobs:
 
 | Input | Default | Purpose |
 |---|---|---|
-| `paths` | empty (always run) | paths-filter patterns, one per line; `!pattern` excludes |
+| `paths` | empty (always run) | One paths-filter pattern per line. A list of only `!pattern` exclusions includes all other files. |
 | `force` | `false` | run regardless of changed paths and earlier results (release workflows) |
 | `reuse` | `true` | skip the task on a default-branch push whose tree a pull request already validated |
 | `check-name` | `Validate` | check that must have passed on the pull request head |
@@ -63,7 +63,7 @@ jobs:
 | `setup-task` | empty | mise task to run first and to seed the dependency cache, e.g. `setup` for `uv sync --locked` |
 | `install-args` | empty (all tools) | subset of mise tools to install |
 | `cache-path` | empty (no cache) | dependency cache directories, one per line |
-| `cache-key-files` | empty | globs whose contents key the dependency cache |
+| `cache-key-files` | empty | File globs for the dependency cache key. If none match, the action warns and skips dependency caching. |
 | `checkout` | `true` | `false` when an earlier step already checked out |
 
 Outputs: `relevant` is `true` when the task ran; `reused` is `true` when a push
@@ -72,6 +72,9 @@ on `relevant`.
 
 Set `timeout-minutes` on the job from its normal runtime plus headroom: a stalled
 tool download otherwise bills until the timeout.
+
+Pull requests with more than 3,000 changed files, or an unknown count, always
+run the checks.
 
 Never put `paths:` on the caller's `pull_request` trigger: a required check that
 never reports blocks the pull request.
@@ -83,8 +86,9 @@ Workflows that do not use the check action can call
 `validated` output. It is `true` only on a push to the default branch whose
 commit is a merged pull request's merge commit with the same tree as that pull
 request's head, where the head passed `check-name` (default `Validate`). Any API
-error yields `false`, so the work runs. The job needs `checks: read`,
-`contents: read`, and `pull-requests: read`.
+error yields `false`, so the work runs. The default `Validate` check must come
+from GitHub Actions. The job needs `checks: read`, `contents: read`, and
+`pull-requests: read`.
 
 ```yaml
       - name: Look for an earlier validation
@@ -105,11 +109,12 @@ job, which bills an extra minute on every run. Migrate to the check action.
 
 `baseline/` describes the repository settings, Actions token permissions, the
 requirement to pin actions by full commit SHA, security features, and rulesets
-every managed repository should have. A
-repository is managed when it is a non-archived, non-fork repository of the
-owner whose `renovate.json` extends `github>AndreaCovelli/renovate-config`.
-Repositories are discovered at run time, so no list of repository names is kept
-here.
+every managed repository should have. The CLI discovers the owner's repositories
+whose `renovate.json` extends `github>AndreaCovelli/renovate-config`, skipping
+forks and archived repositories.
+The root `renovate.json` takes precedence over `.github/renovate.json`. Both
+support JSON comments. A parse error stops discovery and identifies the
+repository and file. The baseline CLI requires Python 3, jq and gh.
 
 ```sh
 bin/baseline check                    # drift report for every managed repository
@@ -118,7 +123,10 @@ bin/baseline apply --only settings,security my-repo
 bin/baseline apply my-repo            # everything, including rulesets
 ```
 
-Apply the rulesets only after the repository's default branch reports the
-`Validate` check; until then pull requests cannot merge. `check` never changes
-anything; `apply` needs explicit repository names or `--all`. Rulesets that the
-baseline does not manage are reported, never deleted.
+Before making `Validate` mandatory, `apply` looks for a completed GitHub Actions
+check with that name on the latest default branch commit. If any selected
+repository lacks the required result, the batch stops before writing changes.
+Enable CI there and wait for the check to finish before retrying.
+
+`check` never changes anything. `apply` needs explicit repository names or
+`--all`. Rulesets that the baseline does not manage are reported, never deleted.

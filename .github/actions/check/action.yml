@@ -73,7 +73,10 @@ runs:
         inputs.paths != '' &&
         inputs.force != 'true' &&
         !github.event.forced &&
-        (github.event_name == 'pull_request' || github.event_name == 'push')
+        (github.event_name == 'push' ||
+          (github.event_name == 'pull_request' &&
+            github.event.pull_request.changed_files != null &&
+            github.event.pull_request.changed_files <= 3000))
       shell: bash
       env:
         PATTERNS: ${{ inputs.paths }}
@@ -81,12 +84,15 @@ runs:
         {
           echo 'yaml<<EOF_FILTER'
           echo 'relevant:'
+          has_positive=false
           while IFS= read -r pattern; do
             pattern="${pattern#"${pattern%%[![:space:]]*}"}"
             pattern="${pattern%"${pattern##*[![:space:]]}"}"
             [[ -z "$pattern" || "$pattern" == \#* ]] && continue
+            if [[ "$pattern" != '!'* || "$pattern" == '!('* ]]; then has_positive=true; fi
             printf "  - '%s'\n" "${pattern//\'/\'\'}"
           done <<< "$PATTERNS"
+          if [[ "$has_positive" == false ]]; then echo "  - '**'"; fi
           echo 'EOF_FILTER'
         } >> "$GITHUB_OUTPUT"
 
@@ -149,15 +155,29 @@ runs:
         cache_save: ${{ github.event_name != 'pull_request' }}
         github_token: ${{ inputs.github-token }}
 
-    - name: Restore dependency cache
-      id: cache
+    - name: Check dependency cache key
+      id: cache-key
       if: >-
         inputs.cache-path != '' &&
-        (steps.decide.outputs.run == 'true' || steps.decide.outputs.reused == 'true')
+        (steps.decide.outputs.run == 'true' ||
+          (steps.decide.outputs.reused == 'true' && inputs.setup-task != ''))
+      shell: bash
+      env:
+        HASH: ${{ hashFiles(inputs.cache-key-files) }}
+      run: |
+        if [[ -z "$HASH" ]]; then
+          echo "::warning::Dependency caching disabled: cache-key-files is empty or matched no files"
+        else
+          echo "key=deps-$RUNNER_OS-$RUNNER_ARCH-$HASH" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Restore dependency cache
+      id: cache
+      if: steps.cache-key.outputs.key != ''
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.cache-path }}
-        key: deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(inputs.cache-key-files) }}
+        key: ${{ steps.cache-key.outputs.key }}
         restore-keys: deps-${{ runner.os }}-${{ runner.arch }}-
         lookup-only: ${{ steps.decide.outputs.reused == 'true' }}
 
@@ -166,7 +186,7 @@ runs:
       if: >-
         inputs.setup-task != '' &&
         (steps.decide.outputs.run == 'true' ||
-          (steps.decide.outputs.reused == 'true' && inputs.cache-path != '' && steps.cache.outputs.cache-hit != 'true'))
+          (steps.decide.outputs.reused == 'true' && steps.cache-key.outputs.key != '' && steps.cache.outputs.cache-hit != 'true'))
       shell: bash
       env:
         TASK: ${{ inputs.setup-task }}
@@ -184,7 +204,7 @@ runs:
     # Only the default branch writes the cache, so pull requests cannot poison it.
     - name: Save dependency cache
       if: >-
-        inputs.cache-path != '' &&
+        steps.cache-key.outputs.key != '' &&
         github.event_name == 'push' &&
         github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
         steps.cache.outputs.cache-hit != 'true' &&
