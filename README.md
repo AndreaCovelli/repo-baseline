@@ -16,7 +16,7 @@ typical run.
 
 Call `tree-validated` once and pass its output to each `check` as `validated`.
 This replaces automatic reuse and the `reuse` input. Move `check-name` to
-`tree-validated` and grant its job `actions: read` instead of `actions: read`.
+`tree-validated` and grant its job `actions: read` instead of `checks: read`.
 Use the PR step name below in the required job to record what checkout tested.
 Without this evidence a push runs the checks again.
 
