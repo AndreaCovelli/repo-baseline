@@ -12,12 +12,19 @@ the `main` ruleset requires. Hosted runners bill every job by the started
 minute, so one job instead of a check job plus a gate job halves the cost of a
 typical run.
 
-On a push to the default branch it also skips the task when the pushed commit
-is the squash merge of a pull request whose head had the same tree and passed
-`Validate`: that exact code was already checked. It still installs the tools and,
-when `setup-task` and a valid dependency cache are configured, runs setup to seed
-a missing cache, because pull requests only read caches. Without a setup task,
-only a push that runs the checks saves the cache.
+### Migrating to v2
+
+Call `tree-validated` once and pass its output to each `check` as `validated`.
+This replaces automatic reuse and the `reuse` input. Move `check-name` to
+`tree-validated` and grant its job `actions: read` instead of `actions: read`.
+Use the PR step name below in the required job to record what checkout tested.
+Without this evidence a push runs the checks again.
+
+List all tools a task needs in `install-args` or leave it empty to install
+everything. The action disables implicit tool installs during tasks.
+Use `setup-task` for prerequisites on normal runs and `seed-task` for warming a
+missing dependency cache on an already validated push. Set both to the same
+task if it serves both purposes.
 
 ```yaml
 permissions:
@@ -33,15 +40,20 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
-      checks: read
+      actions: read
       contents: read
       pull-requests: read
     steps:
-      - name: Check
+      - name: Look for an earlier validation
+        id: earlier
+        uses: AndreaCovelli/repo-baseline/.github/actions/tree-validated@<sha> # vX.Y.Z
+      - name: >-
+          ${{ github.event_name == 'pull_request' &&
+              format('Validate PR #{0} at {1}', github.event.number, github.sha) || 'Check' }}
         id: check
         uses: AndreaCovelli/repo-baseline/.github/actions/check@<sha> # vX.Y.Z
         with:
-          force: ${{ inputs.force == true }}
+          validated: ${{ steps.earlier.outputs.validated }}
           paths: |
             **/*.go
             go.mod
@@ -57,10 +69,10 @@ jobs:
 |---|---|---|
 | `paths` | empty (always run) | One paths-filter pattern per line. A list of only `!pattern` exclusions includes all other files. |
 | `force` | `false` | run regardless of changed paths and earlier results (release workflows) |
-| `reuse` | `true` | skip the task on a default-branch push whose tree a pull request already validated |
-| `check-name` | `Validate` | check that must have passed on the pull request head |
+| `validated` | `false` | result from `tree-validated`, honored only on ordinary default-branch pushes |
 | `task` | `check` | mise task to run |
-| `setup-task` | empty | mise task to run first and to seed the dependency cache, e.g. `setup` for `uv sync --locked` |
+| `setup-task` | empty | mise task to run before normal checks |
+| `seed-task` | empty | mise task used only to populate a missing cache on a reused push |
 | `install-args` | empty (all tools) | subset of mise tools to install |
 | `cache-path` | empty (no cache) | dependency cache directories, one per line |
 | `cache-key-files` | empty | File globs for the dependency cache key. If none match, the action warns and skips dependency caching. |
@@ -81,23 +93,19 @@ never reports blocks the pull request.
 
 ### Skipping work a pull request already did
 
-Workflows that do not use the check action can call
-`.github/actions/tree-validated` and gate their expensive steps or jobs on its
-`validated` output. It is `true` only on a push to the default branch whose
-commit is a merged pull request's merge commit with the same tree as that pull
-request's head, where the head passed `check-name` (default `Validate`). Any API
-error yields `false`, so the work runs. The default `Validate` check must come
-from GitHub Actions. The job needs `checks: read`, `contents: read`, and
-`pull-requests: read`.
+On a default-branch push, `tree-validated` finds the merged PR and looks up
+this workflow's latest pull request run for its head SHA. Both that run and
+its required job (`check-name`, default `Validate`) must have succeeded. The
+successful step named `Validate PR #<number> at <github.sha>` identifies the
+synthetic merge commit tested by the default checkout. Use this convention
+only when the workflow really tests that commit. The tree must match the
+push and the parents must match the previous branch tip and PR head.
+Missing evidence, a force push or an API error means the checks run.
 
-```yaml
-      - name: Look for an earlier validation
-        id: earlier
-        uses: AndreaCovelli/repo-baseline/.github/actions/tree-validated@<sha> # vX.Y.Z
-      - name: Run instrumented tests
-        if: steps.earlier.outputs.validated != 'true'
-        run: ./gradlew connectedCheck
-```
+A reused push with a `seed-task` first looks up the exact dependency key. On
+a miss it installs the tools, restores any fallback and seeds the new key.
+Only pushes to the default branch save caches. PRs can read the base
+branch's caches, but cannot populate that branch's cache scope.
 
 ### Deprecated reusable workflow
 

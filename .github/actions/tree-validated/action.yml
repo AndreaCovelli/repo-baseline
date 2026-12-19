@@ -1,13 +1,12 @@
 name: Tree already validated
 description: >-
-  Report whether a push to the default branch carries exactly the tree that a
-  merged pull request's head already passed the required check with. Use it to
-  skip work that the pull request run already did, while the job still reports
-  its check. Needs contents, pull-requests, and checks read permissions.
+  Verify that the current workflow passed on the merged PR's tested tree and
+  base. Needs actions, contents and pull-requests read permissions and the
+  Validate step name documented in the README.
 
 inputs:
   check-name:
-    description: Required check that must have passed on the pull request head
+    description: Required check that must have passed in the pull request workflow
     default: Validate
   github-token:
     description: Token for the API calls
@@ -30,5 +29,6 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
+        BEFORE: ${{ github.event.before }}
         CHECK_NAME: ${{ inputs.check-name }}
       run: '"$GITHUB_ACTION_PATH/tree-validated.sh"'

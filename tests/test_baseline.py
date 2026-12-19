@@ -236,26 +236,45 @@ class FilterTest(unittest.TestCase):
 
 
 class TreeTest(unittest.TestCase):
-    def test_validate_filters_app_and_api_failure_runs_checks(self):
+    def test_require_the_successful_pr_merge_on_the_same_base(self):
         with tempfile.TemporaryDirectory() as temp:
             fake = Path(temp) / 'gh'
             fake.write_text('''#!/usr/bin/env python3
+import json
 import os
 import sys
-args = sys.argv[1:]
-if os.environ.get("FAIL") and "check-runs" in " ".join(args):
+get = os.environ.get
+path = sys.argv[2].removeprefix('repos/fiction/example/')
+merged = 'a' * 40
+if get('FAIL', 'never') in path:
     sys.exit(1)
-if "check-runs" in " ".join(args):
-    print("0" if "app_id=15368" in args and not os.environ.get("ACTIONS") else "1")
-elif any(x.endswith("/pulls") for x in args):
-    print('[{"merged_at":"today","merge_commit_sha":"merge","head":{"sha":"head"}}]')
+if path == 'commits/push/pulls':
+    data = [dict(number=42, merged_at='today', merge_commit_sha='push',
+                 base=dict(ref='main'), head=dict(sha='head'))]
+elif path == 'actions/workflows/ci.yml/runs?event=pull_request&head_sha=head':
+    data = dict(workflow_runs=[
+        dict(id=7, run_number=2, run_attempt=3, status='completed',
+             conclusion=get('RUN', 'success')),
+        dict(id=6, run_number=1, run_attempt=1, status='completed', conclusion='success')])
+elif path == 'actions/runs/7/attempts/3/jobs?per_page=100':
+    step = dict(name=get('MARKER', 'Validate PR #42 at ' + merged),
+                conclusion=get('STEP', 'success'))
+    data = dict(jobs=[dict(name='Validate', conclusion=get('JOB', 'success'), steps=[step])])
+elif path == 'git/commits/push':
+    data = dict(tree=dict(sha='tree'))
+elif path == 'git/commits/' + merged:
+    data = dict(tree=dict(sha=get('TREE', 'tree')),
+                parents=[dict(sha='base'), dict(sha=get('HEAD', 'head'))])
 else:
-    print("tree")
+    sys.exit('unexpected path: ' + path)
+print(json.dumps(data))
 ''')
             fake.chmod(0o755)
             output = Path(temp) / 'output'
             env = {'PATH': temp + ':' + PATH, 'GITHUB_REPOSITORY': 'fiction/example',
-                   'GITHUB_SHA': 'merge', 'GITHUB_OUTPUT': str(output)}
+                   'GITHUB_SHA': 'push', 'GITHUB_OUTPUT': str(output), 'BEFORE': 'base',
+                   'GITHUB_REF_NAME': 'main',
+                   'GITHUB_WORKFLOW_REF': 'fiction/example/.github/workflows/ci.yml@refs/heads/main'}
             script = str(ROOT / '.github/actions/tree-validated/tree-validated.sh')
 
             def run(**extra):
@@ -264,13 +283,19 @@ else:
                     [script], env=dict(env, **extra), capture_output=True, text=True
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(result.stdout.splitlines()[0], output.read_text())
-                return result.stdout
+                self.assertEqual(result.stdout, output.read_text())
+                return result.stdout.strip()
 
-            self.assertIn('validated=false', run())
-            self.assertIn('validated=true', run(ACTIONS='1'))
-            self.assertIn('validated=true', run(CHECK_NAME='Custom'))
-            self.assertIn('validated=false', run(FAIL='1'))
+            self.assertEqual('validated=true', run())
+            for case in (
+                dict(FAIL='pulls'), dict(FAIL='jobs'), dict(FAIL='git/commits'),
+                dict(CHECK_NAME='Custom'), dict(RUN='failure'), dict(JOB='failure'),
+                dict(STEP='skipped'), dict(MARKER='Validate PR #43 at ' + 'a' * 40),
+                dict(MARKER='Check'), dict(TREE='different'), dict(BEFORE='other'),
+                dict(HEAD='other'),
+            ):
+                with self.subTest(case=case):
+                    self.assertEqual('validated=false', run(**case))
 
 
 if __name__ == '__main__':
