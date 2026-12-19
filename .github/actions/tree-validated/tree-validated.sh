@@ -1,70 +1,47 @@
 #!/usr/bin/env bash
-# Decide whether a pushed commit's tree was already validated by a pull request.
+# The Actions API reports the PR head, but checkout tests the synthetic merge.
+# The caller records that merge SHA in a step of the required job.
 set -euo pipefail
 
-usage() {
-  cat <<'USAGE'
-Usage: tree-validated.sh
-
-Print `validated=true` when the commit GITHUB_SHA is the merge commit of a pull
-request whose head commit has the same tree and a successful CHECK_NAME check
-run, otherwise `validated=false`. Append the result to GITHUB_OUTPUT when set.
-
-Any API error prints `validated=false`, so the caller runs its checks.
-
-Environment:
-  GH_TOKEN           token with contents, pull-requests, and checks read access
-  GITHUB_REPOSITORY  owner/name
-  GITHUB_SHA         pushed commit
-  CHECK_NAME         required check that must have passed (default: Validate)
-USAGE
-}
-
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-  usage
-  exit 0
-fi
-
-: "${GITHUB_REPOSITORY:?}" "${GITHUB_SHA:?}"
-check_name="${CHECK_NAME:-Validate}"
-repo="$GITHUB_REPOSITORY"
-sha="$GITHUB_SHA"
-
 result() {
-  echo "validated=$1"
-  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-    echo "validated=$1" >>"$GITHUB_OUTPUT"
-  fi
-  if [[ "$1" == true ]]; then
-    echo "::notice::$2"
-  else
-    echo "$2" >&2
-  fi
+  echo "validated=$1" | tee -a "${GITHUB_OUTPUT:-/dev/null}"
+  echo "$2" >&2
   exit 0
 }
 
-tree=$(gh api "repos/$repo/git/commits/$sha" --jq .tree.sha) ||
-  result false "Cannot read commit $sha; running checks"
+repo="repos/${GITHUB_REPOSITORY:?}"
+sha="${GITHUB_SHA:?}"
+workflow=${GITHUB_WORKFLOW_REF%@*}
+workflow=${workflow##*/}
+[[ -n "$workflow" && -n "${BEFORE:-}" ]] || result false "No workflow or base for comparison"
 
-pulls=$(gh api "repos/$repo/commits/$sha/pulls") ||
-  result false "Cannot list pull requests for $sha; running checks"
-head=$(jq -r --arg sha "$sha" \
-  'first(.[] | select(.merged_at != null and .merge_commit_sha == $sha) | .head.sha) // empty' \
-  <<<"$pulls")
-[[ -n "$head" ]] || result false "No merged pull request has merge commit $sha; running checks"
+pulls=$(gh api "$repo/commits/$sha/pulls") || result false "Cannot list associated PRs"
+pr=$(jq -er --arg sha "$sha" --arg branch "$GITHUB_REF_NAME" '
+  first(.[] | select(.merged_at and .merge_commit_sha == $sha and .base.ref == $branch)
+    | [.number, .head.sha] | @tsv)' <<<"$pulls") || result false "No matching merged PR"
+read -r number head <<<"$pr"
 
-head_tree=$(gh api "repos/$repo/git/commits/$head" --jq .tree.sha) ||
-  result false "Cannot read pull request head $head; running checks"
-[[ "$head_tree" == "$tree" ]] ||
-  result false "Tree differs from pull request head $head; running checks"
+# Limit the search to this workflow and the latest run for this head. A different
+# PR, a rerun in progress, or an older workflow without a marker all mean recheck.
+runs=$(gh api "$repo/actions/workflows/$workflow/runs?event=pull_request&head_sha=$head") ||
+  result false "Cannot read PR workflow runs"
+run=$(jq -er '(.workflow_runs | max_by(.run_number)) |
+  select(.status == "completed" and .conclusion == "success") |
+  "\(.id)/attempts/\(.run_attempt)"' <<<"$runs") || result false "No successful PR run"
 
-app_filter=()
-if [[ "$check_name" == Validate ]]; then app_filter=(-F app_id=15368); fi
-passed=$(gh api -X GET "repos/$repo/commits/$head/check-runs" \
-  -f check_name="$check_name" -f filter=latest "${app_filter[@]}" \
-  --jq '[.check_runs[] | select(.conclusion == "success")] | length') ||
-  result false "Cannot read check runs of $head; running checks"
-[[ "$passed" -gt 0 ]] ||
-  result false "$check_name did not pass on pull request head $head; running checks"
+jobs=$(gh api "$repo/actions/runs/$run/jobs?per_page=100") || result false "Cannot read PR jobs"
+merge=$(jq -er --arg job "${CHECK_NAME:-Validate}" --arg prefix "Validate PR #$number at " '
+  first(.jobs[] | select(.name == $job and .conclusion == "success") |
+    .steps[] | select(.conclusion == "success" and (.name | startswith($prefix))) |
+    .name | ltrimstr($prefix) | select(test("^[0-9a-f]{40}$")))' <<<"$jobs") ||
+  result false "No evidence of the tested PR merge"
 
-result true "Tree $tree already passed $check_name on pull request head $head; skipping checks"
+tested=$(gh api "$repo/git/commits/$merge") || result false "Cannot read tested merge"
+pushed=$(gh api "$repo/git/commits/$sha") || result false "Cannot read pushed commit"
+# Require the same base as well as the same tree. Otherwise the PR's path
+# filters may have covered only part of a multi-commit push.
+jq -e --arg before "$BEFORE" --arg head "$head" --argjson push "$pushed" '
+  [.parents[].sha] == [$before, $head] and .tree.sha != null and .tree.sha == $push.tree.sha
+' <<<"$tested" >/dev/null || result false "PR base, head or tested tree differs"
+
+result true "PR #$number passed on the same tree and base"

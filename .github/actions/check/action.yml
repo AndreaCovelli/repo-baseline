@@ -4,7 +4,7 @@ description: >-
   a push carries a tree that a pull request already validated, install the
   tools locked in mise.toml, and run one mise task. Use it as a step of the job
   that reports the required `Validate` check, so the check needs no gate job.
-  The job needs contents, pull-requests, and checks read permissions.
+  The job needs contents read access and pull-requests read access for PR path filters.
 
 inputs:
   paths:
@@ -15,19 +15,17 @@ inputs:
   force:
     description: Run the check regardless of changed paths and earlier results (`true` or `false`)
     default: "false"
-  reuse:
-    description: >-
-      Skip the task on a push to the default branch when a merged pull
-      request's head has the same tree and passed `check-name` (`true` or `false`)
-    default: "true"
-  check-name:
-    description: Required check whose earlier success lets a push skip the task
-    default: Validate
+  validated:
+    description: Output of tree-validated for this push, when using PR result reuse
+    default: "false"
   task:
     description: mise task that runs the repository checks
     default: check
   setup-task:
     description: mise task to run before the checks, e.g. to install locked dependencies
+    default: ""
+  seed-task:
+    description: mise task to populate a missing cache on an already validated push only
     default: ""
   install-args:
     description: Tools to install when not every tool in mise.toml is needed
@@ -107,60 +105,31 @@ runs:
         filters: ${{ steps.filter.outputs.yaml }}
         token: ${{ inputs.github-token }}
 
-    - name: Look for an earlier validation
-      id: earlier
-      if: >-
-        inputs.reuse == 'true' &&
-        inputs.force != 'true' &&
-        (steps.changes.outcome == 'skipped' || steps.changes.outputs.relevant == 'true') &&
-        github.event_name == 'push' &&
-        github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-        !github.event.forced
-      shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.github-token }}
-        CHECK_NAME: ${{ inputs.check-name }}
-      run: '"$GITHUB_ACTION_PATH/../tree-validated/tree-validated.sh"'
-
     - name: Decide whether to run
       id: decide
       shell: bash
       env:
         RELEVANT: ${{ steps.changes.outcome == 'skipped' || steps.changes.outputs.relevant == 'true' }}
-        REUSED: ${{ steps.earlier.outputs.validated == 'true' }}
+        REUSED: >-
+          ${{ inputs.validated == 'true' && inputs.force != 'true' && !github.event.forced &&
+              github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       run: |
         run=false
         if [[ "$RELEVANT" == true && "$REUSED" != true ]]; then
           run=true
         elif [[ "$RELEVANT" != true ]]; then
+          REUSED=false
           echo "::notice::No relevant changes; skipping checks"
         fi
         echo "run=$run" >> "$GITHUB_OUTPUT"
         echo "reused=$REUSED" >> "$GITHUB_OUTPUT"
-
-    # A reused push still installs the tools and, through the setup task,
-    # seeds a missing dependency cache: pull requests only read caches, so
-    # main must keep them warm.
-    - name: Set up locked tools
-      if: steps.decide.outputs.run == 'true' || steps.decide.outputs.reused == 'true'
-      uses: jdx/mise-action@9b200bcecbfd6303e69a4a261b2e09e3757440a7 # v5.2.0
-      env:
-        # On a tools cache miss, mise builds go: tools with go install. Their
-        # modules go to a scratch cache: in the default one, their read-only
-        # directories make a dependency cache restore of it fail.
-        GOMODCACHE: ${{ runner.temp }}/mise-gomodcache
-      with:
-        version: 2026.11.7
-        install_args: ${{ inputs.install-args }}
-        cache_save: ${{ github.event_name != 'pull_request' }}
-        github_token: ${{ inputs.github-token }}
 
     - name: Check dependency cache key
       id: cache-key
       if: >-
         inputs.cache-path != '' &&
         (steps.decide.outputs.run == 'true' ||
-          (steps.decide.outputs.reused == 'true' && inputs.setup-task != ''))
+          (steps.decide.outputs.reused == 'true' && inputs.seed-task != ''))
       shell: bash
       env:
         HASH: ${{ hashFiles(inputs.cache-key-files) }}
@@ -171,25 +140,58 @@ runs:
           echo "key=deps-$RUNNER_OS-$RUNNER_ARCH-$HASH" >> "$GITHUB_OUTPUT"
         fi
 
+    # Avoid downloading a large exact hit just to decide whether to seed.
+    - name: Look up dependency cache
+      id: lookup
+      if: steps.decide.outputs.reused == 'true' && steps.cache-key.outputs.key != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.cache-path }}
+        key: ${{ steps.cache-key.outputs.key }}
+        lookup-only: true
+
+    # A reused push still sets up the tools: it saves the tools cache for a
+    # changed mise.lock, or one GitHub evicted, which later PRs restore.
+    - name: Set up locked tools
+      if: steps.decide.outputs.run == 'true' || steps.decide.outputs.reused == 'true'
+      uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      env:
+        # On a tools cache miss, mise builds go: tools with go install. Their
+        # modules go to a scratch cache: in the default one, their read-only
+        # directories make a dependency cache restore of it fail.
+        GOMODCACHE: ${{ runner.temp }}/mise-gomodcache
+      with:
+        version: 2026.12.6
+        install_args: ${{ inputs.install-args }}
+        cache_save: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+        github_token: ${{ inputs.github-token }}
+
     - name: Restore dependency cache
       id: cache
-      if: steps.cache-key.outputs.key != ''
+      if: steps.cache-key.outputs.key != '' && steps.lookup.outputs.cache-hit != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.cache-path }}
         key: ${{ steps.cache-key.outputs.key }}
         restore-keys: deps-${{ runner.os }}-${{ runner.arch }}-
-        lookup-only: ${{ steps.decide.outputs.reused == 'true' }}
+
+    - name: Seed missing cache
+      id: seed
+      if: >-
+        steps.decide.outputs.reused == 'true' && steps.cache.outcome == 'success' &&
+        steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        TASK: ${{ inputs.seed-task }}
+        MISE_TASK_RUN_AUTO_INSTALL: "false"
+      run: mise run "$TASK"
 
     - name: Run setup task
-      id: setup
-      if: >-
-        inputs.setup-task != '' &&
-        (steps.decide.outputs.run == 'true' ||
-          (steps.decide.outputs.reused == 'true' && steps.cache-key.outputs.key != '' && steps.cache.outputs.cache-hit != 'true'))
+      if: steps.decide.outputs.run == 'true' && inputs.setup-task != ''
       shell: bash
       env:
         TASK: ${{ inputs.setup-task }}
+        MISE_TASK_RUN_AUTO_INSTALL: "false"
       run: mise run "$TASK"
 
     - name: Run checks
@@ -197,18 +199,19 @@ runs:
       shell: bash
       env:
         TASK: ${{ inputs.task }}
+        MISE_TASK_RUN_AUTO_INSTALL: "false"
         # Authenticated GitHub requests avoid the anonymous rate limit.
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: mise run "$TASK"
 
-    # Only the default branch writes the cache, so pull requests cannot poison it.
+    # Only default-branch pushes seed the cache shared with PRs.
     - name: Save dependency cache
       if: >-
         steps.cache-key.outputs.key != '' &&
         github.event_name == 'push' &&
         github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
         steps.cache.outputs.cache-hit != 'true' &&
-        (steps.decide.outputs.run == 'true' || steps.setup.outcome == 'success')
+        (steps.decide.outputs.run == 'true' || steps.seed.outcome == 'success')
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.cache-path }}
