@@ -150,10 +150,10 @@ runs:
         key: ${{ steps.cache-key.outputs.key }}
         lookup-only: true
 
+    # A reused push still sets up the tools: it saves the tools cache for a
+    # changed mise.lock, or one GitHub evicted, which later PRs restore.
     - name: Set up locked tools
-      if: >-
-        steps.decide.outputs.run == 'true' ||
-        (steps.cache-key.outputs.key != '' && steps.lookup.outputs.cache-hit != 'true')
+      if: steps.decide.outputs.run == 'true' || steps.decide.outputs.reused == 'true'
       uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       env:
         # On a tools cache miss, mise builds go: tools with go install. Their

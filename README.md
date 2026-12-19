@@ -102,8 +102,10 @@ only when the workflow really tests that commit. The tree must match the
 push and the parents must match the previous branch tip and PR head.
 Missing evidence, a force push or an API error means the checks run.
 
-A reused push with a `seed-task` first looks up the exact dependency key. On
-a miss it installs the tools, restores any fallback and seeds the new key.
+A reused push sets up the tools, so the default branch saves a tools cache
+for a changed `mise.lock` or one GitHub evicted. With a `seed-task`, it also
+looks up the exact dependency key; on a miss it restores any fallback and
+seeds the new key.
 Only pushes to the default branch save caches. PRs can read the base
 branch's caches, but cannot populate that branch's cache scope.
 
