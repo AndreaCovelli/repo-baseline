@@ -94,13 +94,26 @@ runs:
           echo 'EOF_FILTER'
         } >> "$GITHUB_OUTPUT"
 
+    - name: Find the last commit that passed
+      id: base
+      if: >-
+        steps.filter.outcome == 'success' && github.event_name == 'push' &&
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: '"$GITHUB_ACTION_PATH/last-green.sh"'
+
+    # Skipped when no earlier commit passed, which runs every check.
     - name: Detect relevant changes
       id: changes
-      if: steps.filter.outcome == 'success'
+      if: >-
+        steps.filter.outcome == 'success' &&
+        (steps.base.outcome == 'skipped' || steps.base.outputs.sha != '')
       uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
       with:
         # Pull requests compare with their base branch; paths-filter warns if base is set.
-        base: ${{ github.event_name == 'push' && github.ref || '' }}
+        base: ${{ steps.base.outputs.sha || (github.event_name == 'push' && github.ref) || '' }}
         predicate-quantifier: some-with-excludes
         filters: ${{ steps.filter.outputs.yaml }}
         token: ${{ inputs.github-token }}
@@ -110,8 +123,11 @@ runs:
       shell: bash
       env:
         RELEVANT: ${{ steps.changes.outcome == 'skipped' || steps.changes.outputs.relevant == 'true' }}
+        # A pull request's path filter covers only its own changes, so its
+        # result stands for the whole tree only when its base had passed.
         REUSED: >-
           ${{ inputs.validated == 'true' && inputs.force != 'true' && !github.event.forced &&
+              (steps.base.outcome == 'skipped' || steps.base.outputs.sha == github.event.before) &&
               github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       run: |
         run=false
@@ -160,9 +176,13 @@ runs:
         # modules go to a scratch cache: in the default one, their read-only
         # directories make a dependency cache restore of it fail.
         GOMODCACHE: ${{ runner.temp }}/mise-gomodcache
+        TOOLS_LOCK_HASH: ${{ hashFiles('mise.lock', 'mise.*.lock') }}
       with:
         version: 2026.12.6
         install_args: ${{ inputs.install-args }}
+        # The action's default key with the lockfiles in place of every mise
+        # config file, so editing a task in mise.toml keeps the tools cache.
+        cache_key: "{{cache_key_prefix}}-{{platform}}-{{version}}{{#if mise_env}}-{{mise_env}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}-p{{cache_period}}-{{#if env.TOOLS_LOCK_HASH}}lock-{{env.TOOLS_LOCK_HASH}}{{else}}{{file_hash}}{{/if}}"
         cache_save: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         github_token: ${{ inputs.github-token }}
 

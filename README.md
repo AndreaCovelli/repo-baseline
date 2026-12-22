@@ -85,6 +85,10 @@ on `relevant`.
 Set `timeout-minutes` on the job from its normal runtime plus headroom: a stalled
 tool download otherwise bills until the timeout.
 
+A default-branch push is compared with the last commit whose push run of this
+workflow passed, not with the previous commit, so an unrelated push cannot turn
+a failed branch green. This needs `actions: read`; without it, or when no
+earlier commit passed, every check runs.
 Pull requests with more than 3,000 changed files, or an unknown count, always
 run the checks.
 
@@ -100,10 +104,13 @@ successful step named `Validate PR #<number> at <github.sha>` identifies the
 synthetic merge commit tested by the default checkout. Use this convention
 only when the workflow really tests that commit. The tree must match the
 push and the parents must match the previous branch tip and PR head.
-Missing evidence, a force push or an API error means the checks run.
+Missing evidence, a force push or an API error means the checks run. So does a
+previous branch tip that has not passed when `paths` is set, because the pull
+request's path filter covered only its own changes.
 
 A reused push sets up the tools, so the default branch saves a tools cache
-for a changed `mise.lock` or one GitHub evicted. With a `seed-task`, it also
+for a changed `mise.lock` or one GitHub evicted. Other `mise.toml` edits keep
+the tools cache. With a `seed-task`, it also
 looks up the exact dependency key; on a miss it restores any fallback and
 seeds the new key.
 Only pushes to the default branch save caches. PRs can read the base
