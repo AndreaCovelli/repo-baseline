@@ -235,6 +235,58 @@ class FilterTest(unittest.TestCase):
             self.assertNotIn("  - '**'", output.read_text())
 
 
+class LastGreenTest(unittest.TestCase):
+    def test_nearest_passing_ancestor_or_nothing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo = root / 'repo'
+            git = ['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@example.com']
+
+            def commit():
+                subprocess.run([*git, 'commit', '-q', '--allow-empty', '-m', 'x'], check=True)
+                return subprocess.run([*git, 'rev-parse', 'HEAD'], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            subprocess.run(['git', 'init', '-q', '-b', 'main', str(repo)], check=True)
+            green, red, head = commit(), commit(), commit()
+            fake = root / 'gh'
+            fake.write_text('''#!/usr/bin/env python3
+import json
+import os
+import sys
+args = sys.argv[1:]
+if os.environ.get('FAIL'):
+    sys.exit(1)
+assert 'repos/fiction/example/actions/workflows/ci.yml/runs' in args, args
+for want in ('branch=main', 'event=push', 'status=success'):
+    assert want in args, args
+print(json.dumps(dict(workflow_runs=[
+    dict(head_sha=sha) for sha in os.environ['GREEN'].split()])))
+''')
+            fake.chmod(0o755)
+            output = root / 'output'
+            env = {'PATH': f'{temp}:{PATH}', 'GITHUB_OUTPUT': str(output),
+                   'GITHUB_REPOSITORY': 'fiction/example', 'GITHUB_SHA': head,
+                   'GITHUB_REF_NAME': 'main',
+                   'GITHUB_WORKFLOW_REF': 'fiction/example/.github/workflows/ci.yml@refs/heads/main'}
+            unknown = 'f' * 40
+            for want, extra in (
+                (green, dict(GREEN=green)),
+                (red, dict(GREEN=f'{red} {green}')),
+                (green, dict(GREEN=f'{head} {unknown} {green}')),
+                ('', dict(GREEN=head)),
+                ('', dict(GREEN='')),
+                ('', dict(GREEN=green, FAIL='1')),
+            ):
+                with self.subTest(extra=extra):
+                    output.write_text('')
+                    result = subprocess.run(
+                        [str(ROOT / '.github/actions/check/last-green.sh')], cwd=repo,
+                        env=dict(env, **extra), capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(f'sha={want}\n', output.read_text())
+
+
 class TreeTest(unittest.TestCase):
     def test_require_the_successful_pr_merge_on_the_same_base(self):
         with tempfile.TemporaryDirectory() as temp:
