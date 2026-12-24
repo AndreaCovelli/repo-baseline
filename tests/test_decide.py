@@ -65,6 +65,8 @@ class DecideTest(unittest.TestCase):
         env = {
             "PATH": f"{self.root}:{os.environ['PATH']}",
             "RESPONSES": json.dumps(responses or {}),
+            # Hosted runners trust every checkout in the system configuration.
+            "GIT_CONFIG_NOSYSTEM": "1",
             "GITHUB_OUTPUT": str(output),
             "GITHUB_REPOSITORY": "fiction/example",
             "GITHUB_WORKFLOW_REF": f"fiction/example/{WORKFLOW}@refs/heads/main",
