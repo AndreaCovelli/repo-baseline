@@ -102,7 +102,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
-      run: '"$GITHUB_ACTION_PATH/last-green.sh"'
+      run: '"$GITHUB_ACTION_PATH/../last-green/last-green.sh"'
 
     # Skipped when no earlier commit passed, which runs every check.
     - name: Detect relevant changes

@@ -281,7 +281,7 @@ print(json.dumps(dict(workflow_runs=[
                 with self.subTest(extra=extra):
                     output.write_text('')
                     result = subprocess.run(
-                        [str(ROOT / '.github/actions/check/last-green.sh')], cwd=repo,
+                        [str(ROOT / '.github/actions/last-green/last-green.sh')], cwd=repo,
                         env=dict(env, **extra), capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(f'sha={want}\n', output.read_text())

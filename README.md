@@ -95,6 +95,14 @@ run the checks.
 Never put `paths:` on the caller's `pull_request` trigger: a required check that
 never reports blocks the pull request.
 
+### Selecting checks yourself
+
+A workflow that chooses its jobs without `paths` needs the same comparison. After a
+checkout with `fetch-depth: 0`, call `last-green` in a job with `actions: read` and
+compare the push with its `sha` output. When `sha` is empty, run every check. Reuse a
+`tree-validated` result only when `sha` equals `github.event.before`, because the pull
+request selected checks for its own changes alone.
+
 ### Skipping work a pull request already did
 
 On a default-branch push, `tree-validated` finds the merged PR and looks up

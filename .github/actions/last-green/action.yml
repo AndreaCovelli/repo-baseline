@@ -1,0 +1,31 @@
+name: Last commit that passed
+description: >-
+  Find the newest ancestor whose push run of the current workflow passed, for
+  callers that select their own checks. Needs the actions read permission and a
+  checkout with the full history.
+
+inputs:
+  github-token:
+    description: Token for the API calls
+    default: ${{ github.token }}
+
+outputs:
+  sha:
+    description: >-
+      The commit to compare with. Empty means run every check: no earlier commit
+      passed, or this is not an ordinary push to the default branch.
+    value: ${{ steps.find.outputs.sha }}
+
+runs:
+  using: composite
+  steps:
+    - name: Find the last commit that passed
+      id: find
+      if: >-
+        github.event_name == 'push' &&
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+        !github.event.forced
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: '"$GITHUB_ACTION_PATH/last-green.sh"'
