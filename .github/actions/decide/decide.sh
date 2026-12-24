@@ -15,9 +15,19 @@ if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRAN
 fi
 
 # Name the evidence after the content the task sees, not after a commit: a
-# squash merge gets a new commit with the tree the pull request tested.
-evidence="validated-${JOB:-$GITHUB_JOB}-$TASK-$(git rev-parse 'HEAD^{tree}')"
-evidence=${evidence//[^A-Za-z0-9._-]/-}
+# squash merge gets a new commit with the tree the pull request tested. The hash
+# tells apart keys and tasks that look the same once joined and sanitized.
+evidence=""
+if tree=$(git rev-parse 'HEAD^{tree}' 2>/dev/null); then
+  key=${EVIDENCE_KEY:-$GITHUB_JOB}
+  id=$(printf '%s\0' "$key" "$TASK" | git hash-object --stdin)
+  evidence="validated-$key-$TASK-${id:0:12}-$tree"
+  evidence=${evidence//[^A-Za-z0-9._-]/-}
+else
+  error=$(git rev-parse 'HEAD^{tree}' 2>&1 >/dev/null) || true
+  error=${error//'%'/%25}
+  echo "::warning::$TASK: cannot skip or record a pass, git cannot read the checkout: ${error//$'\n'/%0A}"
+fi
 
 # result RELEVANT REUSED REASON
 result() {
@@ -91,9 +101,11 @@ while IFS= read -r pattern; do
   pattern="${pattern#"${pattern%%[![:space:]]*}"}"
   pattern="${pattern%"${pattern##*[![:space:]]}"}"
   [[ -n "$pattern" && "$pattern" != \#* ]] || continue
-  # Git would match these literally, find no change and skip the task.
-  if [[ "$pattern" == *'{'* || "$pattern" =~ [!@+?*]\( ]]; then
-    echo "::error::Unsupported path pattern '$pattern': braces and extglobs are not git globs"
+  # Git would match these literally, or ** within one directory only, find no
+  # change and skip the task.
+  if [[ "$pattern" == *['{|']* || "$pattern" =~ [!@+?*]\( ||
+    "${pattern#!}" =~ [^/]\*\*|\*\*[^/] ]]; then
+    echo "::error::Unsupported path pattern '$pattern': git globs have no braces, extglobs or |, and ** must be a whole path segment"
     exit 1
   fi
   if [[ "$pattern" == '!'* ]]; then
@@ -104,10 +116,18 @@ while IFS= read -r pattern; do
 done <<<"$PATTERNS"
 
 [[ "$FORCE" != true ]] || result true false "running because force is set"
+[[ -n "$evidence" ]] || result true false "running, git cannot read the checkout"
 
+reason=running
 if ((${#pathspecs[@]})); then
+  # Git cannot match patterns inside a submodule, so any submodule change counts.
+  submodule=$'\n:([0-7]+ )?160000 '
   if ! base=$(base_commit); then
     echo "No commit to compare with"
+  elif ! changes=$(git diff --raw --no-renames --ignore-submodules=none "$base" HEAD); then
+    echo "Cannot list the changes since $base"
+  elif [[ $'\n'"$changes" =~ $submodule ]]; then
+    reason="running, a submodule changed"
   elif git diff --quiet "$base" HEAD -- "${pathspecs[@]}"; then
     result false false "skipped, no relevant change since $base"
   fi
@@ -117,4 +137,4 @@ if [[ "$default_branch_push" == true ]] && passed_in_pull_request; then
   result false true "skipped, a pull request passed on the same files"
 fi
 
-result true false "running"
+result true false "$reason"

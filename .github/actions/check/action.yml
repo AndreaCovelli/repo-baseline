@@ -18,6 +18,11 @@ inputs:
   task:
     description: mise task that runs the repository checks
     default: check
+  evidence-key:
+    description: >-
+      Identifies the check whose passes can be reused; empty means the current job id.
+      Use the same value in `check` and `decide`.
+    default: ""
   setup-task:
     description: mise task to run before the checks, e.g. to install locked dependencies
     default: ""
@@ -67,6 +72,7 @@ runs:
         paths: ${{ inputs.paths }}
         force: ${{ inputs.force }}
         task: ${{ inputs.task }}
+        evidence-key: ${{ inputs.evidence-key }}
         github-token: ${{ inputs.github-token }}
 
     - name: Check dependency cache key
@@ -156,14 +162,18 @@ runs:
     # The push that merges these files looks this name up. Losing it only costs a
     # rerun, so a full artifact quota must not fail the checks.
     - name: Write down the pass
-      if: github.event_name == 'pull_request' && steps.decide.outputs.relevant == 'true'
+      if: >-
+        github.event_name == 'pull_request' && steps.decide.outputs.relevant == 'true' &&
+        steps.decide.outputs.evidence != ''
       shell: bash
       env:
         EVIDENCE: ${{ steps.decide.outputs.evidence }}
       run: echo "$EVIDENCE" > "$RUNNER_TEMP/validated"
 
     - name: Record the pass
-      if: github.event_name == 'pull_request' && steps.decide.outputs.relevant == 'true'
+      if: >-
+        github.event_name == 'pull_request' && steps.decide.outputs.relevant == 'true' &&
+        steps.decide.outputs.evidence != ''
       continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:

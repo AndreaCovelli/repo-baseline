@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -57,7 +58,7 @@ class DecideTest(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", "x")
         return self.git("rev-parse", "HEAD")
 
-    def decide(self, event="push", cwd=None, responses=None, **extra):
+    def run_script(self, event="push", cwd=None, responses=None, **extra):
         cwd = cwd or self.repo
         output = self.root / "output"
         output.write_text("")
@@ -70,18 +71,24 @@ class DecideTest(unittest.TestCase):
             "GITHUB_EVENT_NAME": event,
             "GITHUB_REF": "refs/heads/main" if event == "push" else "refs/pull/1/merge",
             "GITHUB_REF_NAME": "main",
-            "GITHUB_SHA": self.git("rev-parse", "HEAD", cwd=cwd),
+            "GITHUB_SHA": self.git("rev-parse", "HEAD"),
             "GITHUB_JOB": "validate",
             "DEFAULT_BRANCH": "main",
             "TASK": "check",
-            **dict.fromkeys(("JOB", "PATTERNS", "FORCE", "FORCED", "BEFORE"), ""),
+            **dict.fromkeys(("EVIDENCE_KEY", "PATTERNS", "FORCE", "FORCED", "BEFORE"), ""),
             **extra,
         }
         result = subprocess.run(
             [str(SCRIPT)], cwd=cwd, env=env, check=False, capture_output=True, text=True
         )
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        return dict(line.split("=", 1) for line in output.read_text().splitlines())
+        self.log = result.stderr + result.stdout
+        outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        return result.returncode, outputs
+
+    def decide(self, *args, **kwargs):
+        code, outputs = self.run_script(*args, **kwargs)
+        self.assertEqual(code, 0, self.log)
+        return outputs
 
     def assert_decision(self, decision, outputs):
         relevant, reused = outputs["relevant"], outputs["reused"]
@@ -127,10 +134,73 @@ class DecideTest(unittest.TestCase):
 
     def test_unsupported_patterns_fail_instead_of_never_matching(self):
         self.commit("a")
-        for pattern in ("*.{js,ts}", "!(docs)/**", "src/+(a|b)"):
-            with self.subTest(pattern=pattern), self.assertRaises(AssertionError) as caught:
-                self.decide(PATTERNS=pattern)
-            self.assertIn("Unsupported path pattern", str(caught.exception))
+        for pattern in (
+            "*.{js,ts}",
+            "!(docs)/**",
+            "src/+(a)",
+            "(src|lib)/**",
+            "**.go",
+            "src/**.go",
+            "src**/a.go",
+            "!**.md",
+        ):
+            for cwd in (self.repo, self.root):
+                with self.subTest(pattern=pattern, cwd=cwd):
+                    code, outputs = self.run_script(cwd=cwd, PATTERNS=pattern)
+                    self.assertEqual((1, {}), (code, outputs))
+                    self.assertIn("Unsupported path pattern", self.log)
+
+    def test_unreadable_checkout_runs_without_evidence(self):
+        self.commit("a.go")
+        no_git = self.root / "no-git"
+        no_git.mkdir()
+        for tool in ("bash", "tee"):
+            (no_git / tool).symlink_to(shutil.which(tool))
+        # Without a name to look for, the API lists every artifact.
+        source = {"id": 7, "repository_id": 1, "head_repository_id": 1}
+        run = {"event": "pull_request", "conclusion": "success", "path": WORKFLOW}
+        responses = {"": {"artifacts": [{"workflow_run": source}]}, "actions/runs/7": run}
+        for error, cwd, extra in (
+            ("not a git repository", self.root, {}),
+            ("dubious ownership", self.repo, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}),
+            ("git: command not found", self.repo, {"PATH": str(no_git)}),
+        ):
+            for event in ("pull_request", "push"):
+                for options in ({}, {"PATTERNS": "**/*.md"}, {"FORCE": "true"}):
+                    with self.subTest(error=error, event=event, options=options):
+                        outputs = self.decide(event, cwd, responses, **extra, **options)
+                        self.assert_decision("run", outputs)
+                        self.assertEqual("", outputs["evidence"])
+                        self.assertRegex(self.log, f"(?m)^::warning::.*{error}")
+
+    def test_submodule_change_always_runs(self):
+        old, new = self.commit("a.c"), self.commit("a.c")
+
+        def update(commit):
+            self.git("update-index", "--add", "--cacheinfo", f"160000,{commit},sub")
+            self.git("commit", "-q", "-m", "submodule")
+            return self.git("rev-parse", "HEAD")
+
+        def decide(before, patterns):
+            branch = {"GITHUB_REF": "refs/heads/topic", "BEFORE": before}
+            return self.decide(PATTERNS=patterns, **branch)
+
+        for ignore in ("none", "all"):
+            path = self.repo / ".gitmodules"
+            path.write_text(f'[submodule "sub"]\npath = sub\nurl = ./sub\nignore = {ignore}\n')
+            self.git("add", ".gitmodules")
+            before = update(old)
+            changed = update(new)
+            for patterns in ("sub/**", "sub/src/**", "**/*.c", "docs/**", "!sub/**"):
+                with self.subTest(ignore=ignore, patterns=patterns):
+                    self.assert_decision("run", decide(before, patterns))
+                    self.assertIn("running, a submodule changed", self.log)
+            self.git("commit", "-q", "--allow-empty", "-m", "x")
+            (self.repo / "x.md").write_text(ignore)
+            self.git("add", "x.md")
+            self.git("commit", "-q", "-m", "unrelated")
+            with self.subTest(ignore=ignore, patterns="unrelated change"):
+                self.assert_decision("skip", decide(changed, "sub/**\n**/*.c"))
 
     def test_push_compares_with_the_nearest_passing_ancestor(self):
         green = self.commit("a.go")
@@ -170,7 +240,7 @@ class DecideTest(unittest.TestCase):
         self.git("switch", "-q", "main")
         self.git("merge", "-q", "--no-ff", "-m", "merge", "pr")
         evidence = self.decide("pull_request")["evidence"]
-        self.assertRegex(evidence, "^validated-validate-check-[0-9a-f]{40}$")
+        self.assertRegex(evidence, "^validated-validate-check-[0-9a-f]{12}-[0-9a-f]{40}$")
         # The squash merge is another commit with the same files.
         self.git("reset", "-q", "--hard", "HEAD^1")
         self.git("merge", "-q", "--squash", "pr")
@@ -192,7 +262,9 @@ class DecideTest(unittest.TestCase):
             ("reuse", recorded(), {"FORCED": "true"}),
             ("run", recorded(), {"FORCE": "true"}),
             ("run", recorded(), {"TASK": "other"}),
-            ("run", recorded(), {"JOB": "other"}),
+            ("run", recorded(), {"GITHUB_JOB": "other"}),
+            ("run", recorded(), {"EVIDENCE_KEY": "other"}),
+            ("reuse", recorded(), {"GITHUB_JOB": "select", "EVIDENCE_KEY": "validate"}),
             ("run", recorded(), {"GITHUB_REF": "refs/heads/topic"}),
             ("run", recorded(repository=2), {}),
             ("run", recorded(repository=None), {}),
@@ -209,12 +281,30 @@ class DecideTest(unittest.TestCase):
         self.commit("a.go")
         self.assert_decision("run", self.decide(responses=recorded()))
 
-    def test_evidence_name_is_a_valid_artifact_name(self):
+    def test_calls_with_different_evidence_keys_do_not_share_a_pass(self):
         self.commit("a")
-        self.assertRegex(
-            self.decide(TASK="check:docs", JOB="docs")["evidence"],
-            "^validated-docs-check-docs-[0-9a-f]{40}$",
+        evidence = self.decide("pull_request", EVIDENCE_KEY="api")["evidence"]
+        source = {"id": 7, "repository_id": 1, "head_repository_id": 1}
+        run = {"event": "pull_request", "conclusion": "success", "path": WORKFLOW}
+        responses = {evidence: {"artifacts": [{"workflow_run": source}]}, "actions/runs/7": run}
+        for decision, key in (("reuse", "api"), ("run", "web"), ("run", "")):
+            with self.subTest(key=key):
+                self.assert_decision(decision, self.decide(responses=responses, EVIDENCE_KEY=key))
+
+    def test_evidence_name_is_valid_and_unambiguous(self):
+        self.commit("a")
+        names = set()
+        calls = (
+            ("docs", "check:docs"),
+            ("docs", "check-docs"),
+            ("test", "unit:api"),
+            ("test-unit", "api"),
         )
+        for key, task in calls:
+            names.add(self.decide(TASK=task, EVIDENCE_KEY=key)["evidence"])
+        self.assertEqual(len(calls), len(names))
+        for name in names:
+            self.assertRegex(name, "^validated-[a-z-]+-[0-9a-f]{12}-[0-9a-f]{40}$")
 
 
 if __name__ == "__main__":
