@@ -1,22 +1,19 @@
 name: Repository check
 description: >-
   Check out the repository, skip the work when no relevant path changed or when
-  a push carries a tree that a pull request already validated, install the
-  tools locked in mise.toml, and run one mise task. Use it as a step of the job
-  that reports the required `Validate` check, so the check needs no gate job.
-  The job needs contents read access and pull-requests read access for PR path filters.
+  a pull request already passed on the same files, install the tools locked in
+  mise.toml, and run one mise task. Use it as a step of the job that reports the
+  required `Validate` check, so the check needs no gate job. The job needs
+  contents read access, and actions read access on pushes.
 
 inputs:
   paths:
     description: >-
-      dorny/paths-filter patterns, one per line, that make the check relevant.
-      Empty runs the check on every event.
+      Git glob patterns, one per line, that make the check relevant. `!` excludes,
+      and a list of only exclusions includes all other files. Empty matches any change.
     default: ""
   force:
     description: Run the check regardless of changed paths and earlier results (`true` or `false`)
-    default: "false"
-  validated:
-    description: Output of tree-validated for this push, when using PR result reuse
     default: "false"
   task:
     description: mise task that runs the repository checks
@@ -46,7 +43,7 @@ inputs:
 outputs:
   relevant:
     description: "`true` when the task ran"
-    value: ${{ steps.decide.outputs.run }}
+    value: ${{ steps.decide.outputs.relevant }}
   reused:
     description: "`true` when a push skipped the task because a pull request already validated its tree"
     value: ${{ steps.decide.outputs.reused }}
@@ -58,93 +55,25 @@ runs:
       if: inputs.checkout == 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        # Pull requests list changed files through the API; push comparisons
-        # need the previous commit without an authenticated fetch.
-        fetch-depth: ${{ (inputs.paths != '' && github.event_name == 'push') && '0' || '1' }}
+        # A pull request compares its merge commit with the first parent, a push
+        # with an earlier commit.
+        fetch-depth: ${{ inputs.paths == '' && '1' || github.event_name == 'push' && '0' || '2' }}
         persist-credentials: false
-
-    # A force push discards the previous head, so there is nothing to compare
-    # against: run every check instead, as for manual and scheduled runs.
-    - name: Build path filter
-      id: filter
-      if: >-
-        inputs.paths != '' &&
-        inputs.force != 'true' &&
-        !github.event.forced &&
-        (github.event_name == 'push' ||
-          (github.event_name == 'pull_request' &&
-            github.event.pull_request.changed_files != null &&
-            github.event.pull_request.changed_files <= 3000))
-      shell: bash
-      env:
-        PATTERNS: ${{ inputs.paths }}
-      run: |
-        {
-          echo 'yaml<<EOF_FILTER'
-          echo 'relevant:'
-          has_positive=false
-          while IFS= read -r pattern; do
-            pattern="${pattern#"${pattern%%[![:space:]]*}"}"
-            pattern="${pattern%"${pattern##*[![:space:]]}"}"
-            [[ -z "$pattern" || "$pattern" == \#* ]] && continue
-            if [[ "$pattern" != '!'* || "$pattern" == '!('* ]]; then has_positive=true; fi
-            printf "  - '%s'\n" "${pattern//\'/\'\'}"
-          done <<< "$PATTERNS"
-          if [[ "$has_positive" == false ]]; then echo "  - '**'"; fi
-          echo 'EOF_FILTER'
-        } >> "$GITHUB_OUTPUT"
-
-    - name: Find the last commit that passed
-      id: base
-      if: >-
-        steps.filter.outcome == 'success' && github.event_name == 'push' &&
-        github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-      shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.github-token }}
-      run: '"$GITHUB_ACTION_PATH/last-green.sh"'
-
-    # Skipped when no earlier commit passed, which runs every check.
-    - name: Detect relevant changes
-      id: changes
-      if: >-
-        steps.filter.outcome == 'success' &&
-        (steps.base.outcome == 'skipped' || steps.base.outputs.sha != '')
-      uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
-      with:
-        # Pull requests compare with their base branch; paths-filter warns if base is set.
-        base: ${{ steps.base.outputs.sha || (github.event_name == 'push' && github.ref) || '' }}
-        predicate-quantifier: some-with-excludes
-        filters: ${{ steps.filter.outputs.yaml }}
-        token: ${{ inputs.github-token }}
 
     - name: Decide whether to run
       id: decide
-      shell: bash
-      env:
-        RELEVANT: ${{ steps.changes.outcome == 'skipped' || steps.changes.outputs.relevant == 'true' }}
-        # A pull request's path filter covers only its own changes, so its
-        # result stands for the whole tree only when its base had passed.
-        REUSED: >-
-          ${{ inputs.validated == 'true' && inputs.force != 'true' && !github.event.forced &&
-              (steps.base.outcome == 'skipped' || steps.base.outputs.sha == github.event.before) &&
-              github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-      run: |
-        run=false
-        if [[ "$RELEVANT" == true && "$REUSED" != true ]]; then
-          run=true
-        elif [[ "$RELEVANT" != true ]]; then
-          REUSED=false
-          echo "::notice::No relevant changes; skipping checks"
-        fi
-        echo "run=$run" >> "$GITHUB_OUTPUT"
-        echo "reused=$REUSED" >> "$GITHUB_OUTPUT"
+      uses: $/.github/actions/decide
+      with:
+        paths: ${{ inputs.paths }}
+        force: ${{ inputs.force }}
+        task: ${{ inputs.task }}
+        github-token: ${{ inputs.github-token }}
 
     - name: Check dependency cache key
       id: cache-key
       if: >-
         inputs.cache-path != '' &&
-        (steps.decide.outputs.run == 'true' ||
+        (steps.decide.outputs.relevant == 'true' ||
           (steps.decide.outputs.reused == 'true' && inputs.seed-task != ''))
       shell: bash
       env:
@@ -169,7 +98,7 @@ runs:
     # A reused push still sets up the tools: it saves the tools cache for a
     # changed mise.lock, or one GitHub evicted, which later PRs restore.
     - name: Set up locked tools
-      if: steps.decide.outputs.run == 'true' || steps.decide.outputs.reused == 'true'
+      if: steps.decide.outputs.relevant == 'true' || steps.decide.outputs.reused == 'true'
       uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       env:
         # On a tools cache miss, mise builds go: tools with go install. Their
@@ -183,7 +112,7 @@ runs:
         # The action's default key with the lockfiles in place of every mise
         # config file, so editing a task in mise.toml keeps the tools cache.
         cache_key: "{{cache_key_prefix}}-{{platform}}-{{version}}{{#if mise_env}}-{{mise_env}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}-p{{cache_period}}-{{#if env.TOOLS_LOCK_HASH}}lock-{{env.TOOLS_LOCK_HASH}}{{else}}{{file_hash}}{{/if}}"
-        cache_save: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+        cache_save: ${{ steps.decide.outputs.default-branch-push }}
         github_token: ${{ inputs.github-token }}
 
     - name: Restore dependency cache
@@ -207,7 +136,7 @@ runs:
       run: mise run "$TASK"
 
     - name: Run setup task
-      if: steps.decide.outputs.run == 'true' && inputs.setup-task != ''
+      if: steps.decide.outputs.relevant == 'true' && inputs.setup-task != ''
       shell: bash
       env:
         TASK: ${{ inputs.setup-task }}
@@ -215,7 +144,7 @@ runs:
       run: mise run "$TASK"
 
     - name: Run checks
-      if: steps.decide.outputs.run == 'true'
+      if: steps.decide.outputs.relevant == 'true'
       shell: bash
       env:
         TASK: ${{ inputs.task }}
@@ -224,14 +153,32 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: mise run "$TASK"
 
+    # The push that merges these files looks this name up. Losing it only costs a
+    # rerun, so a full artifact quota must not fail the checks.
+    - name: Write down the pass
+      if: github.event_name == 'pull_request' && steps.decide.outputs.relevant == 'true'
+      shell: bash
+      env:
+        EVIDENCE: ${{ steps.decide.outputs.evidence }}
+      run: echo "$EVIDENCE" > "$RUNNER_TEMP/validated"
+
+    - name: Record the pass
+      if: github.event_name == 'pull_request' && steps.decide.outputs.relevant == 'true'
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.decide.outputs.evidence }}
+        path: ${{ runner.temp }}/validated
+        # A rerun records the same name again.
+        overwrite: true
+
     # Only default-branch pushes seed the cache shared with PRs.
     - name: Save dependency cache
       if: >-
         steps.cache-key.outputs.key != '' &&
-        github.event_name == 'push' &&
-        github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+        steps.decide.outputs.default-branch-push == 'true' &&
         steps.cache.outputs.cache-hit != 'true' &&
-        (steps.decide.outputs.run == 'true' || steps.seed.outcome == 'success')
+        (steps.decide.outputs.relevant == 'true' || steps.seed.outcome == 'success')
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.cache-path }}

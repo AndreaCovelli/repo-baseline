@@ -1,332 +1,402 @@
-#!/usr/bin/env bash
-# Compare repositories with the baseline in baseline/, or apply it.
-#
-#   baseline check [repo...]                       report drift (default: every managed repo)
-#   baseline apply [--only PARTS] (--all | repo...)  apply the baseline
-#
-# Managed repositories are the owner's non-archived, non-fork repositories
-# whose renovate.json extends the owner's renovate-config preset. They are
-# discovered at run time, so no list of (private) repository names is kept here.
-#
-# PARTS is a comma-separated subset of settings,security,rulesets. Apply
-# rulesets only once the repository's default branch reports the required
-# `Validate` check, or pull requests cannot merge.
-set -euo pipefail
-shopt -s inherit_errexit
+#!/usr/bin/env python3
+"""Compare repositories with the baseline in baseline/, or apply it.
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-spec="$root/baseline"
-owner="${BASELINE_OWNER:-$(gh api user --jq .login)}"
-preset="github>$owner/renovate-config"
-all_parts="settings,security,rulesets"
+Managed repositories are the owner's non-archived, non-fork repositories whose
+renovate.json extends the owner's renovate-config preset. They are discovered
+at run time, so no list of (private) repository names is kept here.
+"""
 
-die() { printf 'baseline: %s\n' "$*" >&2; exit 2; }
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
 
-usage() {
-  sed -n '2,13s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
-  exit "${1:-2}"
-}
+SPEC = Path(__file__).resolve().parents[1] / "baseline"
+PARTS = ("settings", "security", "rulesets")
 
-# Print the managed repositories, one per line. A missing renovate.json is
-# null in GraphQL, so only real API errors fail the query.
-managed_repos() {
-  gh api graphql --paginate -F owner="$owner" -F query=@- <<'GQL' |
+REPOSITORIES_QUERY = """
 query($owner: String!, $endCursor: String) {
   repositoryOwner(login: $owner) {
     repositories(first: 100, after: $endCursor, ownerAffiliations: OWNER, isFork: false, isArchived: false) {
       nodes {
         name
-        a: object(expression: "HEAD:renovate.json") { ... on Blob { text } }
-        b: object(expression: "HEAD:.github/renovate.json") { ... on Blob { text } }
+        root: object(expression: "HEAD:renovate.json") { ... on Blob { text } }
+        github: object(expression: "HEAD:.github/renovate.json") { ... on Blob { text } }
       }
       pageInfo { hasNextPage endCursor }
     }
   }
 }
-GQL
-    jq -c '.data.repositoryOwner.repositories.nodes[]' |
-    python3 "$root/bin/managed-repos.py" "$preset" "$owner" |
-    sort -f
-}
-
-require_managed() {
-  local managed repo
-  managed="$(managed_repos)"
-  for repo in "$@"; do
-    grep -qixF -- "$repo" <<<"$managed" || die "$owner/$repo is not a managed repository"
-  done
-}
-
-# Print the id of the live ruleset named $1 in the list $2, or nothing.
-ruleset_id() { jq -r --arg n "$1" 'map(select(.name == $n)) | first | .id // empty' <<<"$2"; }
-
-# Enable (PUT) or disable (DELETE) repos/$1 as the spec value at $2 says.
-toggle() {
-  local method
-  case "$(jq -c "$2" "$spec/settings.json")" in
-    true) method=PUT ;;
-    false) method=DELETE ;;
-    *) die "invalid boolean $2 in settings.json" ;;
-  esac
-  gh api -X "$method" "repos/$1" --silent
-}
-
-# Print one line per difference between a spec ruleset ($1) and the live one ($2).
-# Only parameters named in the spec are compared, so new API defaults do not
-# show up as drift; rule types must match exactly.
-ruleset_diff() {
-  jq -nr --slurpfile want "$1" --argjson have "$2" '
-    def norm_actors: (. // []) | map({actor_id, actor_type, bypass_mode}) | sort_by(.actor_type, .actor_id);
-    def norm_refs: {include: ((.ref_name.include // []) | sort), exclude: ((.ref_name.exclude // []) | sort)};
-    def norm_value: if type == "array" then sort_by(tostring) else . end;
-    $want[0] as $w
-    | ($w.rules | map({key: .type, value: (.parameters // {})}) | from_entries) as $wr
-    | ($have.rules | map({key: .type, value: (.parameters // {})}) | from_entries) as $hr
-    | [
-        (["target", "enforcement"][] as $k
-          | select($w[$k] != $have[$k])
-          | "\($k): \($have[$k]) -> \($w[$k])"),
-        (select(($w.conditions | norm_refs) != ($have.conditions | norm_refs))
-          | "refs: \($have.conditions | norm_refs | tojson) -> \($w.conditions | norm_refs | tojson)"),
-        (select(($w.bypass_actors | norm_actors) != ($have.bypass_actors | norm_actors))
-          | "bypass: \($have.bypass_actors | norm_actors | tojson) -> \($w.bypass_actors | norm_actors | tojson)"),
-        (($wr | keys) - ($hr | keys) | .[] | "missing rule: \(.)"),
-        (($hr | keys) - ($wr | keys) | .[] | "extra rule: \(.)"),
-        ($wr | to_entries[] | .key as $t | select($hr | has($t))
-          | .value | to_entries[]
-          | select((.value | norm_value) != ($hr[$t][.key] | norm_value))
-          | "\($t).\(.key): \($hr[$t][.key] | tojson) -> \(.value | tojson)")
-      ]
-    | .[]'
-}
-
-# Print "$2.<key>: live -> spec" for each key of the spec object $1 whose value
-# differs in the live JSON object on stdin.
-spec_diff() {
-  jq -r --slurpfile s "$spec/settings.json" --arg section "$1" --arg label "$2" '
-    . as $have | $s[0][$section] | to_entries[]
-    | select($have[.key] != .value)
-    | "\($label).\(.key): \($have[.key]) -> \(.value)"'
-}
-
-# Print drift lines for one repository.
-drift() {
-  local repo="$1" r="$owner/$1" info public
-  info="$(gh api "repos/$r")"
-  public="$(jq -r '.visibility == "public"' <<<"$info")"
-
-  spec_diff repository settings <<<"$info"
-  gh api "repos/$r/actions/permissions/workflow" | spec_diff actions_workflow_permissions actions
-  # GitHub ignores these settings, and keeps them false, while Actions is
-  # disabled, so a disabled repository cannot drift from them.
-  gh api "repos/$r/actions/permissions" --jq 'select(.enabled)' |
-    spec_diff actions_permissions actions
-
-  local want have
-  want="$(jq -r .security.vulnerability_alerts "$spec/settings.json")"
-  have="$(gh api graphql -F owner="$owner" -F name="$repo" -F query=@- \
-    --jq .data.repository.hasVulnerabilityAlertsEnabled <<'GQL'
+"""
+ALERTS_QUERY = """
 query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) { hasVulnerabilityAlertsEnabled }
 }
-GQL
-  )"
-  [[ "$have" == "$want" ]] || echo "security.vulnerability_alerts: $have -> $want"
-  want="$(jq -r .security.automated_security_fixes "$spec/settings.json")"
-  have="$(gh api "repos/$r/automated-security-fixes" --jq .enabled)"
-  [[ "$have" == "$want" ]] || echo "security.automated_security_fixes: $have -> $want"
-  want="$(jq -r .security.immutable_releases "$spec/settings.json")"
-  have="$(gh api "repos/$r/immutable-releases" --jq .enabled)"
-  [[ "$have" == "$want" ]] || echo "security.immutable_releases: $have -> $want"
+"""
 
-  if [[ "$public" == true ]]; then
-    jq -r --slurpfile s "$spec/settings.json" '
-      . as $have | $s[0].public_security as $want
-      | ["secret_scanning", "secret_scanning_push_protection"][] as $k
-      | ($have.security_and_analysis[$k].status // "disabled") as $h
-      | select($h != $want[$k])
-      | "security.\($k): \($h) -> \($want[$k])"' <<<"$info"
-    want="$(jq -r .public_security.private_vulnerability_reporting "$spec/settings.json")"
-    have="$(gh api "repos/$r/private-vulnerability-reporting" --jq .enabled)"
-    [[ "$have" == "$want" ]] || echo "security.private_vulnerability_reporting: $have -> $want"
-  fi
 
-  local live file name id
-  live="$(gh api "repos/$r/rulesets?includes_parents=false" --paginate)"
-  local -a managed=()
-  for file in "$spec"/rulesets/*.json; do
-    name="$(jq -r .name "$file")"
-    managed+=("$name")
-    id="$(ruleset_id "$name" "$live")"
-    if [[ -z "$id" ]]; then
-      echo "ruleset '$name': missing"
-      continue
-    fi
-    ruleset_diff "$file" "$(gh api "repos/$r/rulesets/$id")" | sed "s/^/ruleset '$name' /"
-  done
-  jq -r --args '.[].name | select(IN($ARGS.positional[]) | not) | "ruleset \u0027\(.)\u0027: not managed by the baseline"' \
-    "${managed[@]}" <<<"$live"
-}
+class BaselineError(Exception):
+    """A problem to report without a traceback."""
 
-# Print the drift report for one repository and set drifted=1 if it differs.
-# Never call it from `if`, `while`, `!`, `&&` or `||`: there bash ignores
-# errexit, so a failed request would read as no drift.
-drifted=0
-report() {
-  local out
-  out="$(drift "$1")"
-  if [[ -z "$out" ]]; then
-    printf '%s: ok\n' "$1"
-  else
-    printf '%s:\n' "$1"
-    printf '  %s\n' "${out//$'\n'/$'\n'  }"
-    drifted=1
-  fi
-}
 
-cmd_check() {
-  local -a repos=("$@")
-  if ((${#repos[@]})); then
-    require_managed "${repos[@]}"
-  else
-    mapfile -t repos < <(managed_repos)
-    wait "$!"
-  fi
-  local repo
-  for repo in "${repos[@]}"; do
-    report "$repo"
-  done
-  return "$drifted"
-}
+def gh(*args, body=None):
+    """Return the JSON response of `gh api`, or None if it is empty."""
+    command = ["gh", "api", *args]
+    if body is not None:
+        command += ["--input", "-"]
+    result = subprocess.run(
+        command,
+        input=None if body is None else json.dumps(body),
+        stdout=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout) if result.stdout.strip() else None
 
-apply_settings() {
-  local r="$owner/$1"
-  jq .repository "$spec/settings.json" |
-    gh api -X PATCH "repos/$r" --input - --silent
-  jq .actions_workflow_permissions "$spec/settings.json" |
-    gh api -X PUT "repos/$r/actions/permissions/workflow" --input - --silent
-  # The PUT requires `enabled` and resets an omitted allowed_actions, so keep
-  # both live values. A repository with Actions disabled has no allowed_actions.
-  gh api "repos/$r/actions/permissions" |
-    jq --slurpfile s "$spec/settings.json" '
-      {enabled, allowed_actions} | with_entries(select(.value != null))
-      | . + $s[0].actions_permissions' |
-    gh api -X PUT "repos/$r/actions/permissions" --input - --silent
-}
 
-apply_security() {
-  local r="$owner/$1" public
-  toggle "$r/vulnerability-alerts" .security.vulnerability_alerts
-  toggle "$r/automated-security-fixes" .security.automated_security_fixes
-  toggle "$r/immutable-releases" .security.immutable_releases
+def load(path):
+    try:
+        return json.loads(path.read_text())
+    except ValueError as error:
+        raise BaselineError(f"cannot parse {path.name}: {error}") from error
 
-  public="$(gh api "repos/$r" --jq '.visibility == "public"')"
-  [[ "$public" == true ]] || return 0
-  jq '.public_security | {security_and_analysis: {
-        secret_scanning: {status: .secret_scanning},
-        secret_scanning_push_protection: {status: .secret_scanning_push_protection}}}' \
-    "$spec/settings.json" | gh api -X PATCH "repos/$r" --input - --silent
-  toggle "$r/private-vulnerability-reporting" .public_security.private_vulnerability_reporting
-}
 
-apply_rulesets() {
-  local repo="$1" r="$owner/$1" live file name id
-  live="$(gh api "repos/$r/rulesets?includes_parents=false" --paginate)"
-  for file in "$spec"/rulesets/*.json; do
-    name="$(jq -r .name "$file")"
-    id="$(ruleset_id "$name" "$live")"
-    if [[ -n "$id" ]]; then
-      gh api -X PUT "repos/$r/rulesets/$id" --input "$file" --silent
-    else
-      gh api -X POST "repos/$r/rulesets" --input "$file" --silent
-    fi
-  done
-}
+def load_settings():
+    settings = load(SPEC / "settings.json")
+    toggles = settings["security"] | settings["public_security"]
+    if not all(isinstance(value, bool) for value in toggles.values()):
+        raise BaselineError("settings.json requires boolean security toggle values")
+    return settings
 
-# Validate toggle values before any request can change a repository.
-validate_settings() {
-  jq -s -e 'length == 1 and (.[0] | [(.security.vulnerability_alerts, .security.automated_security_fixes,
-    .security.immutable_releases, .public_security.private_vulnerability_reporting)
-    | type == "boolean"] | all)' "$spec/settings.json" >/dev/null ||
-    die "settings.json requires boolean security toggle values"
-}
 
-requires_validate() {
-  jq -s -e 'if length != 1 then error("expected one ruleset") else .[0] |
-    .enforcement == "active" and .target == "branch" and
-    (.conditions.ref_name.include | index("~DEFAULT_BRANCH") != null) and
-    (.conditions.ref_name.exclude | index("~DEFAULT_BRANCH") == null) and
-    any(.rules[]?; .type == "required_status_checks" and
-      any(.parameters.required_status_checks[]?; .context == "Validate" and .integration_id == 15368)) end' <<<"$1" >/dev/null
-}
+def load_rulesets():
+    return [load(path) for path in sorted((SPEC / "rulesets").glob("*.json"))]
 
-# First activation must have an Actions check reported on the current tip.
-preflight_ruleset() {
-  local r="$owner/$1" live id current count
-  live="$(gh api "repos/$r/rulesets?includes_parents=false" --paginate)"
-  id="$(ruleset_id main "$live")"
-  if [[ -n "$id" ]]; then
-    current="$(gh api "repos/$r/rulesets/$id")"
-    # Any exclusion could match the default branch by name or pattern.
-    if requires_validate "$current" && jq -e '.conditions.ref_name.exclude == []' <<<"$current" >/dev/null; then
-      return
-    fi
-  fi
-  count="$(gh api -X GET "repos/$r/commits/HEAD/check-runs" -f check_name=Validate -F app_id=15368 --jq '[.check_runs[] | select(.name == "Validate" and .app.id == 15368 and .status == "completed")] | length')"
-  [[ "$count" -gt 0 ]] || die "$r: default branch tip has no completed GitHub Actions Validate check; enable CI and wait for it to report before applying rulesets"
-}
 
-cmd_apply() {
-  local parts="$all_parts" all=false
-  local -a repos=()
-  while (($#)); do
-    case "$1" in
-      --only) parts="${2:?--only needs a value}"; shift 2 ;;
-      --all) all=true; shift ;;
-      -h|--help) usage 0 ;;
-      -*) die "unknown option $1" ;;
-      *) repos+=("$1"); shift ;;
-    esac
-  done
-  if [[ "$all" == true ]]; then
-    ((${#repos[@]} == 0)) || die "use either --all or repository names"
-    mapfile -t repos < <(managed_repos)
-    wait "$!"
-  fi
-  ((${#repos[@]})) || die "apply needs repository names or --all"
-  [[ "$all" == true ]] || require_managed "${repos[@]}"
+# Discovery
 
-  local part needs_rulesets=false
-  for part in ${parts//,/ }; do
-    [[ ",$all_parts," == *",$part,"* ]] || die "unknown part $part"
-    [[ "$part" != rulesets ]] || needs_rulesets=true
-  done
 
-  local repo
-  if [[ "$needs_rulesets" == true ]]; then
-    local desired status
-    desired="$(cat "$spec/rulesets/main.json")"
-    if requires_validate "$desired"; then
-      for repo in "${repos[@]}"; do preflight_ruleset "$repo"; done
-    else
-      status=$?
-      [[ "$status" == 1 ]] || die "cannot parse main ruleset spec"
-    fi
-  fi
-  for repo in "${repos[@]}"; do
-    for part in ${parts//,/ }; do
-      printf '%s: applying %s\n' "$repo" "$part"
-      "apply_$part" "$repo"
-    done
-    report "$repo"
-  done
-  return "$drifted"
-}
+def parse_jsonc(text):
+    """Parse JSON with comments. Strings are matched first, so they keep `//`."""
+    pattern = r'("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*.*?\*/'
+    return json.loads(re.sub(pattern, lambda m: m[1] or " ", text, flags=re.DOTALL))
 
-(($#)) || usage
-case "$1" in
-  check) validate_settings; shift; cmd_check "$@" ;;
-  apply) validate_settings; shift; cmd_apply "$@" ;;
-  -h|--help) usage 0 ;;
-  *) usage ;;
-esac
+
+def extends_preset(config, preset):
+    extends = config.get("extends", []) if isinstance(config, dict) else None
+    if not isinstance(extends, list) or not all(isinstance(e, str) for e in extends):
+        raise ValueError("extends must be an array of strings")
+    return any(e == preset or e.startswith((f"{preset}#", f"{preset}:")) for e in extends)
+
+
+def managed_repos(owner):
+    """List the managed repositories, reading the config file Renovate would use."""
+    pages = gh(
+        *("graphql", "--paginate", "--slurp"),
+        *("-F", f"owner={owner}", "-f", f"query={REPOSITORIES_QUERY}"),
+    )
+    names = []
+    for page in pages:
+        for node in page["data"]["repositoryOwner"]["repositories"]["nodes"]:
+            # A missing file is null in GraphQL, so only real API errors fail.
+            if node["root"] is not None:
+                blob, path = node["root"], "renovate.json"
+            else:
+                blob, path = node["github"], ".github/renovate.json"
+            if blob is None:
+                continue
+            try:
+                managed = extends_preset(
+                    parse_jsonc(blob.get("text") or ""), f"github>{owner}/renovate-config"
+                )
+            except ValueError as error:
+                raise BaselineError(f"{owner}/{node['name']}: {path}: {error}") from error
+            if managed:
+                names.append(node["name"])
+    return sorted(names, key=str.lower)
+
+
+def select_repos(owner, names):
+    """Return the named repositories, or every managed one without names."""
+    managed = managed_repos(owner)
+    known = {name.lower() for name in managed}
+    for name in names:
+        if name.lower() not in known:
+            raise BaselineError(f"{owner}/{name} is not a managed repository")
+    return names or managed
+
+
+# Drift
+
+
+def show(value):
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def values_diff(label, want, have):
+    for key, value in want.items():
+        if have.get(key) != value:
+            yield f"{label}.{key}: {show(have.get(key))} -> {show(value)}"
+
+
+def toggle_path(repo, key):
+    return f"repos/{repo}/{key.replace('_', '-')}"
+
+
+def read_toggle(repo, key):
+    if key == "vulnerability_alerts":
+        # REST answers 404 both for disabled alerts and for a missing permission.
+        owner, name = repo.split("/")
+        fields = ("-F", f"owner={owner}", "-F", f"name={name}", "-f", f"query={ALERTS_QUERY}")
+        return gh("graphql", *fields)["data"]["repository"]["hasVulnerabilityAlertsEnabled"]
+    return gh(toggle_path(repo, key))["enabled"]
+
+
+def live_rulesets(repo):
+    """Map the names of the repository's own rulesets to their ids."""
+    pages = gh(f"repos/{repo}/rulesets?includes_parents=false", "--paginate", "--slurp")
+    return {ruleset["name"]: ruleset["id"] for page in pages for ruleset in page}
+
+
+def refs(ruleset):
+    names = (ruleset.get("conditions") or {}).get("ref_name") or {}
+    return {key: sorted(names.get(key) or []) for key in ("include", "exclude")}
+
+
+def bypass_actors(ruleset):
+    keys = ("actor_id", "actor_type", "bypass_mode")
+    actors = [{key: actor.get(key) for key in keys} for actor in ruleset.get("bypass_actors") or []]
+    return sorted(actors, key=json.dumps)
+
+
+def rule_parameters(ruleset):
+    return {rule["type"]: rule.get("parameters") or {} for rule in ruleset["rules"]}
+
+
+def unordered(value):
+    if not isinstance(value, list):
+        return value
+    return sorted(value, key=lambda item: json.dumps(item, sort_keys=True))
+
+
+def ruleset_diff(want, have):
+    """Describe how a live ruleset differs from the spec.
+
+    Only parameters named in the spec are compared, so new API defaults do not
+    show up as drift; rule types must match exactly.
+    """
+    for key in ("target", "enforcement"):
+        if want[key] != have.get(key):
+            yield f"{key}: {show(have.get(key))} -> {show(want[key])}"
+    for label, normalize in (("refs", refs), ("bypass", bypass_actors)):
+        if normalize(want) != normalize(have):
+            yield f"{label}: {json.dumps(normalize(have))} -> {json.dumps(normalize(want))}"
+    want_rules, have_rules = rule_parameters(want), rule_parameters(have)
+    yield from (f"missing rule: {rule}" for rule in sorted(want_rules.keys() - have_rules.keys()))
+    yield from (f"extra rule: {rule}" for rule in sorted(have_rules.keys() - want_rules.keys()))
+    for rule, parameters in want_rules.items():
+        if rule not in have_rules:
+            continue
+        for key, value in parameters.items():
+            live = have_rules[rule].get(key)
+            if unordered(value) != unordered(live):
+                yield f"{rule}.{key}: {json.dumps(live)} -> {json.dumps(value)}"
+
+
+def drift(repo, settings, rulesets):
+    """Yield one line per difference between a repository and the baseline."""
+    info = gh(f"repos/{repo}")
+    yield from values_diff("settings", settings["repository"], info)
+    workflow = gh(f"repos/{repo}/actions/permissions/workflow")
+    yield from values_diff("actions", settings["actions_workflow_permissions"], workflow)
+    actions = gh(f"repos/{repo}/actions/permissions")
+    # GitHub ignores these settings, and keeps them false, while Actions is
+    # disabled, so a disabled repository cannot drift from them.
+    if actions["enabled"]:
+        yield from values_diff("actions", settings["actions_permissions"], actions)
+
+    toggles = settings["security"]
+    if info.get("visibility") == "public":
+        analysis = info.get("security_and_analysis") or {}
+        want = settings["public_security_and_analysis"]
+        have = {key: (analysis.get(key) or {}).get("status", "disabled") for key in want}
+        yield from values_diff("security", want, have)
+        toggles = toggles | settings["public_security"]
+    yield from values_diff("security", toggles, {key: read_toggle(repo, key) for key in toggles})
+
+    live = live_rulesets(repo)
+    for ruleset in rulesets:
+        name = ruleset["name"]
+        if name not in live:
+            yield f"ruleset '{name}': missing"
+            continue
+        have = gh(f"repos/{repo}/rulesets/{live[name]}")
+        yield from (f"ruleset '{name}' {line}" for line in ruleset_diff(ruleset, have))
+    managed = {ruleset["name"] for ruleset in rulesets}
+    yield from (
+        f"ruleset '{name}': not managed by the baseline" for name in live if name not in managed
+    )
+
+
+def report(owner, name, settings, rulesets):
+    """Print the drift of one repository and return whether there is any."""
+    lines = list(drift(f"{owner}/{name}", settings, rulesets))
+    print(f"{name}:" if lines else f"{name}: ok")
+    for line in lines:
+        print(f"  {line}")
+    return bool(lines)
+
+
+# Apply
+
+
+def write(method, path, body=None):
+    gh("-X", method, path, "--silent", body=body)
+
+
+def apply_settings(repo, settings):
+    write("PATCH", f"repos/{repo}", settings["repository"])
+    permissions = f"repos/{repo}/actions/permissions"
+    write("PUT", f"{permissions}/workflow", settings["actions_workflow_permissions"])
+    # The PUT requires `enabled` and resets an omitted allowed_actions, so keep
+    # both live values. A repository with Actions disabled has no allowed_actions.
+    live = gh(permissions)
+    keep = {key: live[key] for key in ("enabled", "allowed_actions") if live.get(key) is not None}
+    write("PUT", permissions, keep | settings["actions_permissions"])
+
+
+def apply_security(repo, settings):
+    toggles = settings["security"]
+    if gh(f"repos/{repo}")["visibility"] == "public":
+        analysis = settings["public_security_and_analysis"]
+        body = {key: {"status": status} for key, status in analysis.items()}
+        write("PATCH", f"repos/{repo}", {"security_and_analysis": body})
+        toggles = toggles | settings["public_security"]
+    for key, enabled in toggles.items():
+        write("PUT" if enabled else "DELETE", toggle_path(repo, key))
+
+
+def apply_rulesets(repo, rulesets):
+    live = live_rulesets(repo)
+    for ruleset in rulesets:
+        if ruleset["name"] in live:
+            write("PUT", f"repos/{repo}/rulesets/{live[ruleset['name']]}", ruleset)
+        else:
+            write("POST", f"repos/{repo}/rulesets", ruleset)
+
+
+def required_checks(ruleset):
+    """Return the checks, as (name, app id), the ruleset requires on the default branch."""
+    names = refs(ruleset)
+    if (
+        (ruleset["target"], ruleset["enforcement"]) != ("branch", "active")
+        or "~DEFAULT_BRANCH" not in names["include"]
+        or "~DEFAULT_BRANCH" in names["exclude"]
+    ):
+        return set()
+    checks = rule_parameters(ruleset).get("required_status_checks", {})
+    return {
+        (check["context"], check.get("integration_id"))
+        for check in checks.get("required_status_checks", [])
+    }
+
+
+def preflight(repo, rulesets):
+    """Stop before requiring a check that the default branch has never reported."""
+    live = live_rulesets(repo)
+    for ruleset in rulesets:
+        missing = required_checks(ruleset)
+        if missing and ruleset["name"] in live:
+            current = gh(f"repos/{repo}/rulesets/{live[ruleset['name']]}")
+            # Any exclusion could match the default branch by name or pattern.
+            if not refs(current)["exclude"]:
+                missing -= required_checks(current)
+        for name, app in sorted(missing, key=str):
+            fields = ["-f", f"check_name={name}"]
+            if app is not None:
+                fields += ["-F", f"app_id={app}"]
+            runs = gh("-X", "GET", f"repos/{repo}/commits/HEAD/check-runs", *fields)["check_runs"]
+            if not any(run["status"] == "completed" for run in runs):
+                raise BaselineError(
+                    f"{repo}: default branch tip has no completed {name} check; "
+                    "enable CI and wait for it to report before applying rulesets"
+                )
+
+
+# Command line
+
+
+def parse_parts(value):
+    parts = [part.strip() for part in value.split(",")]
+    for part in parts:
+        if part not in PARTS:
+            raise argparse.ArgumentTypeError(f"unknown part {part!r}")
+    return parts
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    check = commands.add_parser("check", help="report drift")
+    check.add_argument("repos", nargs="*", metavar="repo", help="default: every managed repository")
+    apply = commands.add_parser("apply", help="apply the baseline")
+    apply.add_argument(
+        "--only",
+        type=parse_parts,
+        default=PARTS,
+        metavar="PARTS",
+        help=f"comma-separated subset of {','.join(PARTS)}",
+    )
+    apply.add_argument("--all", action="store_true", help="every managed repository")
+    apply.add_argument("repos", nargs="*", metavar="repo")
+    args = parser.parse_args()
+    if args.command == "apply" and args.all == bool(args.repos):
+        apply.error("use either --all or repository names")
+    return args
+
+
+def run(args):
+    settings, rulesets = load_settings(), load_rulesets()
+    owner = os.environ.get("BASELINE_OWNER") or gh("user")["login"]
+    names = select_repos(owner, args.repos)
+
+    if args.command == "check":
+        drifted = [report(owner, name, settings, rulesets) for name in names]
+        return any(drifted)
+
+    if "rulesets" in args.only:
+        for name in names:
+            preflight(f"{owner}/{name}", rulesets)
+    steps = {
+        "settings": lambda repo: apply_settings(repo, settings),
+        "security": lambda repo: apply_security(repo, settings),
+        "rulesets": lambda repo: apply_rulesets(repo, rulesets),
+    }
+    drifted = False
+    for name in names:
+        for part in args.only:
+            print(f"{name}: applying {part}")
+            steps[part](f"{owner}/{name}")
+        drifted |= report(owner, name, settings, rulesets)
+    return drifted
+
+
+def main():
+    # Show progress as it happens, in order with the errors gh prints.
+    sys.stdout.reconfigure(line_buffering=True)
+    try:
+        return int(run(parse_args()))
+    except BaselineError as error:
+        print(f"baseline: {error}", file=sys.stderr)
+        return 2
+    except subprocess.CalledProcessError as error:
+        return error.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
