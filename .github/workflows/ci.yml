@@ -24,27 +24,11 @@ jobs:
     permissions:
       actions: read
       contents: read
-      pull-requests: read
     steps:
-      # The check action needs the full history on push to diff against the
-      # previous commit. `$/` dogfoods the actions from this commit.
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
-          persist-credentials: false
-
-      - name: Look for an earlier validation
-        id: earlier
-        uses: $/.github/actions/tree-validated
-
-      - name: >-
-          ${{ github.event_name == 'pull_request' &&
-              format('Validate PR #{0} at {1}', github.event.number, github.sha) || 'Check' }}
+      # `$/` runs the action from this commit.
+      - name: Check
         uses: $/.github/actions/check
         with:
-          checkout: "false"
-          validated: ${{ steps.earlier.outputs.validated }}
           paths: |
             .github/**
             baseline/**
@@ -53,3 +37,4 @@ jobs:
             mise.toml
             mise.lock
             renovate.json
+            ruff.toml

@@ -21,8 +21,10 @@
     "immutable_releases": true
   },
   "public_security": {
-    "secret_scanning": "enabled",
-    "secret_scanning_push_protection": "enabled",
     "private_vulnerability_reporting": true
+  },
+  "public_security_and_analysis": {
+    "secret_scanning": "enabled",
+    "secret_scanning_push_protection": "enabled"
   }
 }

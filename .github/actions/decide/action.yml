@@ -1,0 +1,60 @@
+name: Decide whether a task has to run
+description: >-
+  Report whether a mise task has to run for the checked-out commit, from the
+  changed paths and from an earlier pass of the `check` action on the same
+  files. `check` does this itself; call it directly only to skip whole jobs.
+  Needs a checkout, and on pushes actions read access and the full history.
+
+inputs:
+  paths:
+    description: >-
+      Git glob patterns, one per line, that make the task relevant. `!` excludes,
+      and a list of only exclusions includes all other files. Empty matches any change.
+    default: ""
+  force:
+    description: Run the task regardless of changed paths and earlier results (`true` or `false`)
+    default: "false"
+  task:
+    description: mise task to decide about
+    default: check
+  evidence-key:
+    description: >-
+      Identifies the check whose passes can be reused; empty means the current job id.
+      Use the same value in `check` and `decide`.
+    default: ""
+  github-token:
+    description: Token for the API calls
+    default: ${{ github.token }}
+
+outputs:
+  relevant:
+    description: "`true` when the task has to run"
+    value: ${{ steps.decide.outputs.relevant }}
+  reused:
+    description: "`true` when the task is relevant but already passed on the same files in a pull request"
+    value: ${{ steps.decide.outputs.reused }}
+  evidence:
+    description: >-
+      Name of the artifact that records a pass of the task on these files; empty when
+      git cannot read the checkout
+    value: ${{ steps.decide.outputs.evidence }}
+  default-branch-push:
+    description: "`true` on a push to the default branch, the only run that may save caches"
+    value: ${{ steps.decide.outputs.default-branch-push }}
+
+runs:
+  using: composite
+  steps:
+    - name: Decide whether to run
+      id: decide
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PATTERNS: ${{ inputs.paths }}
+        FORCE: ${{ inputs.force }}
+        TASK: ${{ inputs.task }}
+        EVIDENCE_KEY: ${{ inputs.evidence-key }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        BEFORE: ${{ github.event.before }}
+        FORCED: ${{ github.event.forced }}
+      run: '"$GITHUB_ACTION_PATH/decide.sh"'

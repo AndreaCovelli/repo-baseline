@@ -3,6 +3,8 @@ lockfile = true
 
 [tools]
 "github:kjanat/actionlint" = "1.17.0"
+python = "3.15.3"
+ruff = "0.17.8"
 shellcheck = "0.11.0"
 zizmor = "1.33.1"
 
@@ -12,7 +14,11 @@ run = "actionlint"
 
 [tasks."check:shell"]
 description = "Lint the shell scripts"
-run = "shellcheck bin/baseline .github/actions/*/*.sh"
+run = "shellcheck .github/actions/*/*.sh"
+
+[tasks."check:python"]
+description = "Check Python lint and formatting"
+run = ["ruff check", "ruff format --check"]
 
 [tasks."check:security"]
 description = "Audit GitHub Actions workflows and actions for security issues"
@@ -32,6 +38,7 @@ run = [
   { task = "check:actions" },
   { task = "check:security" },
   { task = "check:shell" },
+  { task = "check:python" },
   { task = "check:json" },
   { task = "check:tests" },
 ]
